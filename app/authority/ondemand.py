@@ -345,10 +345,16 @@ def lookup_moz_top500(domain_name: str) -> Optional[Tuple[int, int, float]]:
         return _MOZ_TOP500_METRICS.get(dom) or _MOZ_TOP500_METRICS.get(dom_no_www)
 
 
+_MAJESTIC_TOP_RAM_LIMIT = 200_000
+_MAJESTIC_MISS_CACHE: Dict[str, Optional[Tuple[int, int, int]]] = {}
+
+
 def lookup_majestic_metrics(domain_name: str) -> Optional[Tuple[int, int, int]]:
     """
     Look up a domain's real measured (GlobalRank, RefSubNets, RefIPs) in the local
     Majestic Million dataset (./data/raw/majestic_million.csv, 1,000,000 domains).
+    Uses packed 64-bit integers for the top 200k domains in RAM (~35MB) + zero-RAM
+    mmap lookup with caching for ranks 200,001..1,000,000 to prevent OOM on 512MB hosts.
     """
     global _MAJESTIC_LOADED
     dom = (domain_name or "").strip().lower()
@@ -362,24 +368,68 @@ def lookup_majestic_metrics(domain_name: str) -> Optional[Tuple[int, int, int]]:
                     import csv
                     with open(_MAJESTIC_CSV_PATH, "r", encoding="utf-8", errors="ignore") as f:
                         reader = csv.reader(f)
-                        header = next(reader, None)
+                        next(reader, None)
                         for row in reader:
                             if len(row) >= 6 and row[0].isdigit():
+                                rk = int(row[0])
+                                if rk > _MAJESTIC_TOP_RAM_LIMIT:
+                                    break
+                                sn = int(row[4]) if row[4].isdigit() else 0
+                                ip = int(row[5]) if row[5].isdigit() else 0
                                 _MAJESTIC_METRICS[row[2].lower()] = (
-                                    int(row[0]),
-                                    int(row[4]) if row[4].isdigit() else 0,
-                                    int(row[5]) if row[5].isdigit() else 0,
+                                    (rk << 40) | (min(sn, 0xFFFFF) << 20) | min(ip, 0xFFFFF)
                                 )
-                    logger.info(f"Loaded {len(_MAJESTIC_METRICS):,} domains with RefSubNets/RefIPs from {_MAJESTIC_CSV_PATH}")
+                    logger.info(f"Loaded top {len(_MAJESTIC_METRICS):,} Majestic domains in compact RAM index from {_MAJESTIC_CSV_PATH}")
                 except Exception as e:
                     logger.debug(f"Could not load Majestic Million CSV: {e}")
-        return _MAJESTIC_METRICS.get(dom)
+
+        packed = _MAJESTIC_METRICS.get(dom)
+        if packed is not None:
+            if isinstance(packed, tuple):
+                return packed
+            return (packed >> 40, (packed >> 20) & 0xFFFFF, packed & 0xFFFFF)
+
+        if dom in _MAJESTIC_MISS_CACHE:
+            return _MAJESTIC_MISS_CACHE[dom]
+
+        found_val: Optional[Tuple[int, int, int]] = None
+        if os.path.exists(_MAJESTIC_CSV_PATH):
+            try:
+                import mmap
+                needle = f",{dom},".encode("utf-8")
+                with open(_MAJESTIC_CSV_PATH, "rb") as f:
+                    with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                        pos = mm.find(needle)
+                        if pos != -1:
+                            line_start = mm.rfind(b"\n", max(0, pos - 64), pos) + 1
+                            line_end = mm.find(b"\n", pos, min(mm.size(), pos + 256))
+                            if line_end == -1:
+                                line_end = mm.size()
+                            line_str = mm[line_start:line_end].decode("utf-8", errors="ignore").strip()
+                            parts = line_str.split(",")
+                            if len(parts) >= 6 and parts[0].isdigit() and parts[2].lower() == dom:
+                                found_val = (
+                                    int(parts[0]),
+                                    int(parts[4]) if parts[4].isdigit() else 0,
+                                    int(parts[5]) if parts[5].isdigit() else 0,
+                                )
+            except Exception:
+                pass
+
+        if len(_MAJESTIC_MISS_CACHE) >= 4096:
+            _MAJESTIC_MISS_CACHE.clear()
+        _MAJESTIC_MISS_CACHE[dom] = found_val
+        return found_val
+
+
+_TRANCO_TOP_RAM_LIMIT = 200_000
+_TRANCO_MISS_CACHE: Dict[str, Optional[int]] = {}
 
 
 def lookup_tranco_rank(domain_name: str) -> Optional[int]:
     """
     Look up a domain's global rank (1 .. 1,000,000) in the local Tranco Top 1M dataset
-    (./data/raw/tranco_top1m.csv). Zero API keys, sub-millisecond after initial load.
+    (./data/raw/tranco_top1m.csv). Keeps top 200k in RAM + zero-RAM mmap fallback with caching.
     """
     global _TRANCO_LOADED
     dom = (domain_name or "").strip().lower()
@@ -394,11 +444,43 @@ def lookup_tranco_rank(domain_name: str) -> Optional[int]:
                         for line in f:
                             parts = line.strip().split(",", 1)
                             if len(parts) == 2 and parts[0].isdigit():
-                                _TRANCO_RANKS[parts[1].lower()] = int(parts[0])
-                    logger.info(f"Loaded {len(_TRANCO_RANKS):,} globally ranked domains from {_TRANCO_CSV_PATH}")
+                                rk = int(parts[0])
+                                if rk > _TRANCO_TOP_RAM_LIMIT:
+                                    break
+                                _TRANCO_RANKS[parts[1].lower()] = rk
+                    logger.info(f"Loaded top {len(_TRANCO_RANKS):,} Tranco domains in compact RAM index from {_TRANCO_CSV_PATH}")
                 except Exception as e:
                     logger.debug(f"Could not load Tranco Top 1M CSV: {e}")
-        return _TRANCO_RANKS.get(dom)
+
+        rk_cached = _TRANCO_RANKS.get(dom)
+        if rk_cached is not None:
+            return rk_cached
+
+        if dom in _TRANCO_MISS_CACHE:
+            return _TRANCO_MISS_CACHE[dom]
+
+        found_rk: Optional[int] = None
+        if os.path.exists(_TRANCO_CSV_PATH):
+            try:
+                import mmap
+                needle = f",{dom}\n".encode("utf-8")
+                with open(_TRANCO_CSV_PATH, "rb") as f:
+                    with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                        pos = mm.find(needle)
+                        if pos == -1:
+                            pos = mm.find(f",{dom}\r\n".encode("utf-8"))
+                        if pos != -1:
+                            line_start = mm.rfind(b"\n", max(0, pos - 32), pos) + 1
+                            rk_bytes = mm[line_start:pos].strip()
+                            if rk_bytes.isdigit():
+                                found_rk = int(rk_bytes)
+            except Exception:
+                pass
+
+        if len(_TRANCO_MISS_CACHE) >= 4096:
+            _TRANCO_MISS_CACHE.clear()
+        _TRANCO_MISS_CACHE[dom] = found_rk
+        return found_rk
 
 
 _PHISHING_CSV_PATH = "./data/raw/phishing_army_domains.txt"
@@ -1765,7 +1847,7 @@ class OnDemandAuthorityAnalyzer:
     # --------------------------------------------------------------------------
 
     def _fetch_single_page(
-        self, url: str, site_boundary: str
+        self, url: str, site_boundary: str, is_seed_page: bool = True
     ) -> Optional[Tuple[CrawledPageSummary, List[ExtractedLinkOccurrence], str]]:
         client = self._create_http_client(timeout=self.http_timeout)
         t0 = time.perf_counter()
@@ -1794,25 +1876,8 @@ class OnDemandAuthorityAnalyzer:
             html_bytes = len(html_text.encode("utf-8", errors="ignore"))
             soup = BeautifulSoup(html_text, "lxml")
 
-            # Discover local application JS bundles for client-rendered sites (React, Vite, Next.js, Vue, Angular)
+            # Discover local application JS bundles ONLY on seed page (never re-download on subpages)
             js_bundle_texts: List[str] = []
-            candidate_script_urls: List[str] = []
-            _skip_script_tokens = (
-                "googletagmanager", "google-analytics", "googlesyndication", "doubleclick",
-                "connect.facebook", "clarity.ms", "hotjar", "cloudflareinsights", "plausible",
-                "jquery", "bootstrap", "popper", "gsap", "swiper", "aos.js", "lottie",
-                "recaptcha", "gstatic.com", "googleapis.com",
-            )
-            for sc_tag in soup.find_all("script", src=True):
-                raw_src = (sc_tag.get("src") or "").strip()
-                if not raw_src or any(tok in raw_src.lower() for tok in _skip_script_tokens):
-                    continue
-                full_sc_url = urljoin(final_norm_url, raw_src)
-                sc_host = (urlsplit(full_sc_url).hostname or "").lower()
-                if (not sc_host or site_boundary in sc_host) and ".js" in full_sc_url.lower():
-                    if full_sc_url not in candidate_script_urls:
-                        candidate_script_urls.append(full_sc_url)
-
             has_spa_markers = any(
                 tok in html_lower
                 for tok in (
@@ -1821,13 +1886,30 @@ class OnDemandAuthorityAnalyzer:
                     "type=\"module\"", "type='module'", "/assets/index", "/static/js/", "/_next/static/",
                 )
             )
-            if candidate_script_urls and (has_spa_markers or len(links) < 6):
-                for sc_url in candidate_script_urls[:3]:
+            if is_seed_page and (has_spa_markers or len(links) < 6):
+                candidate_script_urls: List[str] = []
+                _skip_script_tokens = (
+                    "googletagmanager", "google-analytics", "googlesyndication", "doubleclick",
+                    "connect.facebook", "clarity.ms", "hotjar", "cloudflareinsights", "plausible",
+                    "jquery", "bootstrap", "popper", "gsap", "swiper", "aos.js", "lottie",
+                    "recaptcha", "gstatic.com", "googleapis.com", "vendor", "polyfills", "runtime",
+                )
+                for sc_tag in soup.find_all("script", src=True):
+                    raw_src = (sc_tag.get("src") or "").strip()
+                    if not raw_src or any(tok in raw_src.lower() for tok in _skip_script_tokens):
+                        continue
+                    full_sc_url = urljoin(final_norm_url, raw_src)
+                    sc_host = (urlsplit(full_sc_url).hostname or "").lower()
+                    if (not sc_host or site_boundary in sc_host) and ".js" in full_sc_url.lower():
+                        if full_sc_url not in candidate_script_urls:
+                            candidate_script_urls.append(full_sc_url)
+
+                for sc_url in candidate_script_urls[:2]:
                     try:
-                        sc_resp = client.get(sc_url, timeout=2.5)
+                        sc_resp = client.get(sc_url, timeout=2.0)
                         if sc_resp.status_code == 200 and sc_resp.text:
-                            # Cap inspected bundle text to first 1.5MB for speed
-                            js_bundle_texts.append(sc_resp.text[:1_500_000])
+                            # Cap inspected bundle slice to 350KB for instant linear regex scan & low RAM
+                            js_bundle_texts.append(sc_resp.text[:350_000])
                     except Exception:
                         pass
 
@@ -1842,7 +1924,7 @@ class OnDemandAuthorityAnalyzer:
                 for tok in (
                     "googletagmanager.com", "gtm-", "gtag(", "google-analytics.com",
                     "analytics.js", "cloudflareinsights.com", "clarity.ms", "plausible.io",
-                    "ga('create'", "dataLayer",
+                    "ga('create'", "datalayer",
                 )
             )
             has_favicon = bool(soup.find("link", attrs={"rel": lambda x: x and any("icon" in r.lower() and "apple" not in r.lower() for r in (x if isinstance(x, list) else [x]))})) or ("favicon" in combined_lower)
@@ -1872,18 +1954,20 @@ class OnDemandAuthorityAnalyzer:
             if js_bundle_texts and formatting_tags_count < 10:
                 formatting_tags_count += sum(
                     combined_lower.count(tok)
-                    for tok in ("\"h1\"", "\"h2\"", "\"h3\"", "\"p\"", "\"ul\"", "\"li\"", "\"strong\"", "className")
+                    for tok in ("\"h1\"", "\"h2\"", "\"h3\"", "\"p\"", "\"ul\"", "\"li\"", "\"strong\"", "classname")
                 )
             ad_markers_count = sum(html_lower.count(tok) for tok in ("googlesyndication", "doubleclick.net", "adservice.google", "taboola", "outbrain", "mgid", "adnxs.com", "popads"))
 
-            # Comprehensive Contact Email Detection (HTML + JS bundles + Cloudflare protection)
+            # Comprehensive Contact Email Detection (Bounded O(N) regex with zero catastrophic backtracking)
             _ignored_email_exts = (
                 ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico",
                 ".css", ".js", ".map", ".woff", ".woff2", ".ttf", ".eot",
             )
             found_valid_email = False
-            for em_match in re.finditer(r"\b[a-zA-Z0-9._%+-]+@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,15})\b", combined_source):
-                full_em = em_match.group(0).lower()
+            for em_match in re.finditer(
+                r"(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]{1,40}@([a-zA-Z0-9.-]{1,50}\.[a-zA-Z]{2,12})\b",
+                combined_source,
+            ):
                 dom_em = em_match.group(1).lower()
                 if not dom_em.endswith(_ignored_email_exts) and not any(x in dom_em for x in ("sentry.io", "webpack", "babel", "reactjs", "vitejs")):
                     found_valid_email = True
@@ -1897,27 +1981,27 @@ class OnDemandAuthorityAnalyzer:
                 or ("/contact" in combined_lower)
             )
 
-            # Comprehensive Phone Number Detection (Indian 5+5 spaced '90246 15510', +91, WhatsApp, Landlines & International)
+            # Comprehensive Phone Number Detection (Bounded O(N) patterns: Indian 5+5 spaced '90246 15510', +91, WhatsApp, Landlines & International)
             has_phone = (
                 ("tel:" in combined_lower)
                 or ("callto:" in combined_lower)
                 or ("wa.me/" in combined_lower)
                 or ("api.whatsapp.com/send" in combined_lower)
-                or bool(re.search(r"(?:\+?91[\s.\-()]*)?0?[6-9]\d{4}[\s.\-]*\d{5}\b", combined_source))
-                or bool(re.search(r"(?:\+?91[\s.\-()]*)?0?[6-9]\d{2,3}[\s.\-]+\d{3}[\s.\-]+\d{3,4}\b", combined_source))
-                or bool(re.search(r"\b0\d{2,4}[\s.\-]+\d{6,8}\b", combined_source))
+                or bool(re.search(r"(?<![0-9])(?:\+?91[\s.\-()]*)?0?[6-9]\d{4}[\s.\-]?\d{5}(?![0-9])", combined_source))
+                or bool(re.search(r"(?<![0-9])(?:\+?91[\s.\-()]*)?0?[6-9]\d{2,3}[\s.\-]\d{3}[\s.\-]\d{3,4}(?![0-9])", combined_source))
+                or bool(re.search(r"\b0\d{2,4}[\s.\-]\d{6,8}\b", combined_source))
                 or bool(re.search(r"\b1800[\s.\-]?\d{3,4}[\s.\-]?\d{3,4}\b", combined_source))
                 or bool(re.search(r"(?:\+?\d{1,3}[\s.-]?)?\(?\d{3,4}\)?[\s.-]\d{3}[\s.-]\d{4}\b", combined_source))
-                or bool(re.search(r'(?:phone|telephone|mobile|whatsapp|call\s*us|contact\s*no)["\'\s:=>]{1,15}[\'"]?\+?\d[\d\s().\-]{7,16}\d', combined_lower))
+                or bool(re.search(r'(?:phone|telephone|mobile|whatsapp)["\'\s:=>]{1,10}[\'"]?\+?\d[\d\s().\-]{7,15}\d', combined_lower))
             )
 
             # Comprehensive Social Profile Detection & Extraction (from HTML, JSON-LD, and JS Bundles)
             existing_link_targets = {lnk.normalized_target_url.lower() for lnk in links}
             social_url_matches = re.findall(
-                r"https?://(?:www\.|[a-z]{2}\.)?(?:linkedin\.com|facebook\.com|instagram\.com|twitter\.com|x\.com|youtube\.com|github\.com|pinterest\.com|threads\.net|t\.me|wa\.me|whatsapp\.com|behance\.net|dribbble\.com|medium\.com|trustpilot\.com|crunchbase\.com)(?:/[a-zA-Z0-9_./?=&%\-@+]*)?",
+                r"https?://(?:www\.|[a-z]{2}\.)?(?:linkedin\.com|facebook\.com|instagram\.com|twitter\.com|x\.com|youtube\.com|github\.com|pinterest\.com|threads\.net|t\.me|wa\.me|whatsapp\.com|behance\.net|dribbble\.com|medium\.com|trustpilot\.com|crunchbase\.com)(?:/[a-zA-Z0-9_./?=&%\-@+]{0,80})?",
                 combined_source,
             )
-            for soc_url in social_url_matches:
+            for soc_url in social_url_matches[:25]:
                 clean_soc = soc_url.rstrip(".,;'\")}\\")
                 soc_norm = CanonicalURLNormalizer.normalize_url(clean_soc, base_url=final_norm_url)
                 if soc_norm.is_valid_web_url and soc_norm.normalized_url.lower() not in existing_link_targets:
@@ -1957,7 +2041,7 @@ class OnDemandAuthorityAnalyzer:
                 ):
                     discovered_internal_paths.add(m_route.group(1))
                 for m_nav in re.finditer(
-                    r'["\'](/(?:about|about-us|services|portfolio|locations|company|resources|contact|contact-us|blog|blogs|faq|faqs|pricing|careers|team|our-team|case-studies|testimonials|privacy|privacy-policy|terms|projects|work|solutions|products|features|industries|clients|partners|news|events|support|help|seo|digital-marketing|social-media|web-development|content-marketing|graphic-design|paid-ads)(?:/[a-zA-Z0-9_\-]+)?)["\']',
+                    r'["\'](/(?:about|about-us|services|portfolio|locations|company|resources|contact|contact-us|blog|blogs|faq|faqs|pricing|careers|team|our-team|case-studies|testimonials|privacy|privacy-policy|terms|projects|work|solutions|products|features|industries|clients|partners|news|events|support|help|seo|digital-marketing|social-media|web-development|content-marketing|graphic-design|paid-ads)(?:/[a-zA-Z0-9_\-]{1,40})?)["\']',
                     js_joined,
                     re.IGNORECASE,
                 ):
@@ -1969,7 +2053,7 @@ class OnDemandAuthorityAnalyzer:
                     discovered_internal_paths.add(m_full.group(1))
 
                 _skip_route_prefixes = ("/assets/", "/static/", "/_next/", "/cdn-cgi/", "/api/", "/wp-json/")
-                for r_path in sorted(discovered_internal_paths):
+                for r_path in sorted(discovered_internal_paths)[:40]:
                     r_low = r_path.lower()
                     if any(r_low.startswith(pref) for pref in _skip_route_prefixes):
                         continue
@@ -1989,18 +2073,18 @@ class OnDemandAuthorityAnalyzer:
                                 normalized_target_url=int_norm.normalized_url,
                                 anchor_text=r_path.strip("/").replace("-", " ").title() or "Internal Page",
                                 rel_attributes="",
-                                dom_context="nav",
+                                dom_context="spa_route",
                                 is_internal=True,
                             )
                         )
 
-            # Fallback Sitemap.xml page discovery when page has very few static HTML links
-            if len([l for l in links if site_boundary in l.normalized_target_url]) <= 2 and self._custom_client is None:
+            # Fallback Sitemap.xml page discovery ONLY on seed page when page has very few static HTML links
+            if is_seed_page and len([l for l in links if site_boundary in l.normalized_target_url]) <= 2 and self._custom_client is None:
                 try:
                     sm_url = urljoin(final_norm_url, "/sitemap.xml")
-                    sm_resp = client.get(sm_url, timeout=1.8)
+                    sm_resp = client.get(sm_url, timeout=1.5)
                     if sm_resp.status_code == 200 and "<loc>" in (sm_resp.text or ""):
-                        for loc_m in re.finditer(r"<loc>\s*(https?://[^<\s]+)\s*</loc>", sm_resp.text):
+                        for loc_m in re.finditer(r"<loc>\s*(https?://[^<\s]{4,180})\s*</loc>", sm_resp.text):
                             loc_u = loc_m.group(1).strip()
                             loc_norm = CanonicalURLNormalizer.normalize_url(loc_u, base_url=final_norm_url)
                             if (
@@ -2016,11 +2100,11 @@ class OnDemandAuthorityAnalyzer:
                                         normalized_target_url=loc_norm.normalized_url,
                                         anchor_text="Sitemap Page",
                                         rel_attributes="",
-                                        dom_context="nav",
+                                        dom_context="spa_route",
                                         is_internal=True,
                                     )
                                 )
-                                if len(existing_link_targets) >= 45:
+                                if len(existing_link_targets) >= 40:
                                     break
                 except Exception:
                     pass
@@ -2029,9 +2113,10 @@ class OnDemandAuthorityAnalyzer:
                 s_tag.decompose()
             vis_text = soup.get_text(separator=" ", strip=True)
             if js_bundle_texts and len(vis_text) < 400:
-                js_phrases = re.findall(r'["\']([A-Z][A-Za-z0-9 ,.&\'’\-/()]{18,160})["\']', "\n".join(js_bundle_texts))
+                # Strict double-quote only character class without quotes inside to guarantee O(N) zero backtracking
+                js_phrases = re.findall(r'"([A-Z][A-Za-z0-9 ,.&\-/()]{18,120})"', "\n".join(js_bundle_texts))
                 if js_phrases:
-                    vis_text = (vis_text + " " + " ".join(js_phrases[:80])).strip()
+                    vis_text = (vis_text + " " + " ".join(js_phrases[:60])).strip()
             vis_bytes = len(vis_text.encode("utf-8", errors="ignore"))
             if vis_bytes == 0 and not (meta.title or "").strip() and len(links) == 0:
                 return None
@@ -2203,6 +2288,10 @@ class OnDemandAuthorityAnalyzer:
 
                     if is_int and t_norm not in seen_fetched and is_crawlable_html_url(t_norm):
                         ctx = (lnk.dom_context or "body").lower()
+                        # Do not re-crawl synthetic SPA routes (which all return the same index.html shell);
+                        # they are already registered as internal pages in the link graph!
+                        if ctx == "spa_route":
+                            continue
                         util_penalty = 50 if is_utility_url(t_norm) else 0
                         prio = 1 if ctx in ("main", "article", "nav", "header") else (2 if ctx == "body" else 3)
                         path_depth = t_norm.count("/")
@@ -2238,7 +2327,7 @@ class OnDemandAuthorityAnalyzer:
             worker_results: List[Tuple[str, CrawledPageSummary, List[ExtractedLinkOccurrence]]] = []
             with ThreadPoolExecutor(max_workers=min(4, len(to_crawl))) as pool:
                 future_to_url = {
-                    pool.submit(self._fetch_single_page, u, site_boundary): u
+                    pool.submit(self._fetch_single_page, u, site_boundary, False): u
                     for u in to_crawl
                 }
                 for fut in as_completed(future_to_url):
