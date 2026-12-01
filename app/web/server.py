@@ -42,14 +42,17 @@ from app.authority.ondemand import (
     normalize_user_target,
     warmup_authority_datasets_async,
 )
+from app.authority.submission_classifier import detect_submission_opportunity
 from app.database.mongo_store import (
     build_options_profile_key,
     canonicalize_unique_url_key,
     get_cached_bulk_urls_from_mongodb,
     get_cached_report_from_mongodb,
+    get_cached_submission_types_from_mongodb,
     get_configured_mongo_uri,
     get_mongo_status,
     save_bulk_urls_to_mongodb_async,
+    save_submission_types_to_mongodb_async,
 )
 from app.web.pages import get_footer_page_html, is_footer_page
 
@@ -66,8 +69,10 @@ _RECENT_CHECKS: Deque[Dict[str, Any]] = deque(maxlen=25)
 _RAM_REPORT_CACHE_LOCK = threading.Lock()
 _RAM_REPORT_CACHE: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
 _RAM_BULK_CACHE: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
+_RAM_SUBMISSION_CACHE: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
 MAX_RAM_REPORT_CACHE = 256
 MAX_RAM_BULK_CACHE = 15000
+MAX_RAM_SUBMISSION_CACHE = 15000
 _RAM_CACHE_TTL_SEC = 7 * 86400.0
 _LIBC_HANDLE: Any = None
 
@@ -86,6 +91,14 @@ def _set_ram_bulk_cache(bulk_key: str, ts_mono: float, value: Dict[str, Any]) ->
         _RAM_BULK_CACHE.move_to_end(bulk_key)
         while len(_RAM_BULK_CACHE) > MAX_RAM_BULK_CACHE:
             _RAM_BULK_CACHE.popitem(last=False)
+
+
+def _set_ram_submission_cache(sub_key: str, ts_mono: float, value: Dict[str, Any]) -> None:
+    with _RAM_REPORT_CACHE_LOCK:
+        _RAM_SUBMISSION_CACHE[sub_key] = (ts_mono, value)
+        _RAM_SUBMISSION_CACHE.move_to_end(sub_key)
+        while len(_RAM_SUBMISSION_CACHE) > MAX_RAM_SUBMISSION_CACHE:
+            _RAM_SUBMISSION_CACHE.popitem(last=False)
 
 
 def _release_os_memory() -> None:
@@ -522,6 +535,95 @@ def evaluate_bulk_urls(
         "unique_evaluated": len(results),
         "duplicates_skipped": duplicates_skipped,
         "results": results,
+    }
+
+
+def evaluate_bulk_submission_types(
+    raw_urls: List[str],
+    fetch_live: bool = True,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    """
+    Classify filtered URLs/domains across 18 backlink submission opportunities
+    (Profile Creation, Classifieds, Q&A, Business Listing, Blog Commenting, Digital PR,
+    Forum, Reddit/Scoop.it, Directory, Pinterest/Behance, Social Bookmarking, Image, Video,
+    Article, Infographic, PDF/Doc, Guest Posting, Web 2.0 Blogs) with 7-day RAM & MongoDB caching.
+    """
+    import time as _time
+
+    candidate_tokens = extract_clean_bulk_tokens(raw_urls)
+    if not candidate_tokens:
+        return {
+            "status": "FAILED",
+            "error_message": "No valid URLs or domains provided for submission type check.",
+            "results": [],
+        }
+
+    unique_targets: List[Tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_u in candidate_tokens:
+        try:
+            target_url, _tk, _ru, site_boundary = normalize_user_target(raw_u)
+            if not site_boundary or "." not in site_boundary:
+                continue
+            canon_k = canonicalize_unique_url_key(target_url, site_boundary)
+            if not canon_k or canon_k in seen:
+                continue
+            seen.add(canon_k)
+            unique_targets.append((raw_u, canon_k))
+        except Exception:
+            continue
+
+    capped_targets = unique_targets[:MAX_BULK_URLS]
+    now_mono = _time.monotonic()
+    cached_by_canon: Dict[str, Dict[str, Any]] = {}
+    missing_canons: List[str] = []
+
+    if not force_refresh:
+        with _RAM_REPORT_CACHE_LOCK:
+            for _ru, ck in capped_targets:
+                hit = _RAM_SUBMISSION_CACHE.get(ck)
+                if hit is not None and (now_mono - hit[0]) < _RAM_CACHE_TTL_SEC:
+                    cached_by_canon[ck] = dict(hit[1])
+                else:
+                    missing_canons.append(ck)
+
+        if missing_canons:
+            mongo_hits = get_cached_submission_types_from_mongodb(missing_canons)
+            for ck, val in mongo_hits.items():
+                cached_by_canon[ck] = val
+                _set_ram_submission_cache(ck, now_mono, val)
+
+    uncached = [(ru, ck) for (ru, ck) in capped_targets if ck not in cached_by_canon]
+    freshly_classified: Dict[str, Dict[str, Any]] = {}
+
+    def _classify_one(pair: Tuple[str, str]) -> Tuple[str, Dict[str, Any]]:
+        raw_u, ck = pair
+        res = detect_submission_opportunity(raw_u, fetch_live=fetch_live, timeout=3.2)
+        res["canonical_input_url"] = ck
+        return ck, res
+
+    if uncached:
+        max_workers = min(5, max(1, len(uncached)))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for ck, res_obj in pool.map(_classify_one, uncached):
+                freshly_classified[ck] = res_obj
+                if res_obj.get("status") == "COMPLETED":
+                    _set_ram_submission_cache(ck, now_mono, res_obj)
+        save_submission_types_to_mongodb_async(list(freshly_classified.values()))
+        _release_os_memory()
+
+    out_results: List[Dict[str, Any]] = []
+    for raw_u, ck in capped_targets:
+        entry = dict(cached_by_canon[ck]) if ck in cached_by_canon else dict(freshly_classified[ck])
+        entry["input_url"] = raw_u
+        entry["canonical_input_url"] = ck
+        out_results.append(entry)
+
+    return {
+        "status": "COMPLETED",
+        "total_evaluated": len(out_results),
+        "results": out_results,
     }
 
 
@@ -1537,6 +1639,72 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       font-size: 0.68rem;
       font-weight: 700;
       vertical-align: middle;
+    }
+
+    .bulk-detect-sub-btn {
+      background: #4f46e5;
+      color: #ffffff;
+      border: none;
+      border-radius: 10px;
+      padding: 0.46rem 0.92rem;
+      font-size: 0.8rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      transition: all 0.16s ease;
+    }
+
+    .bulk-detect-sub-btn:hover:not(:disabled) {
+      background: #4338ca;
+      transform: translateY(-1px);
+    }
+
+    .bulk-detect-sub-btn:disabled {
+      opacity: 0.65;
+      cursor: not-allowed;
+    }
+
+    .bulk-sub-select {
+      padding: 0.38rem 0.6rem;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: #0f172a;
+      background: #ffffff;
+      max-width: 190px;
+    }
+
+    .bulk-sub-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      background: #eef2ff;
+      color: #3730a3;
+      border: 1px solid #c7d2fe;
+      font-size: 0.76rem;
+      font-weight: 700;
+    }
+
+    .bulk-sub-pill-muted {
+      background: #f1f5f9;
+      color: #64748b;
+      border-color: #e2e8f0;
+    }
+
+    .bulk-link-hint-pill {
+      display: inline-block;
+      margin-left: 0.35rem;
+      padding: 0.14rem 0.45rem;
+      border-radius: 999px;
+      font-size: 0.68rem;
+      font-weight: 700;
+      background: #ecfeff;
+      color: #0e7490;
+      border: 1px solid #a5f3fc;
     }
 
     /* =====================================================================
@@ -4113,7 +4281,33 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <label>DA &gt; <input type="number" id="filterMinDa" value="40" min="0" max="100" step="1" class="bulk-filter-num-input" /></label>
             <label>PA &gt; <input type="number" id="filterMinPa" value="40" min="0" max="100" step="1" class="bulk-filter-num-input" /></label>
             <label>Spam &lt; <input type="number" id="filterMaxSpam" value="10" min="0" max="100" step="1" class="bulk-filter-num-input" />%</label>
+            <select id="filterSubmissionType" class="bulk-sub-select" onchange="onSubmissionFilterChange()" title="Filter by backlink submission category">
+              <option value="">All Submission Types</option>
+              <option value="Profile Creation">Profile Creation</option>
+              <option value="Classifieds">Classifieds</option>
+              <option value="Question Answers (Q&amp;A)">Question Answers (Q&amp;A)</option>
+              <option value="Business Listing">Business Listing</option>
+              <option value="Blog Commenting">Blog Commenting</option>
+              <option value="Digital PR / HARO">Digital PR / HARO</option>
+              <option value="Forum Participation">Forum Participation</option>
+              <option value="Reddit / Scoop.it">Reddit / Scoop.it</option>
+              <option value="Directory Submission">Directory Submission</option>
+              <option value="Pinterest / Behance">Pinterest / Behance</option>
+              <option value="Social Bookmarking">Social Bookmarking</option>
+              <option value="Image Submission">Image Submission</option>
+              <option value="Video Submission">Video Submission</option>
+              <option value="Article Submission">Article Submission</option>
+              <option value="Infographic Submission">Infographic Submission</option>
+              <option value="PDF / Doc Submission">PDF / Doc Submission</option>
+              <option value="Guest Posting">Guest Posting</option>
+              <option value="Web 2.0 Blogs">Web 2.0 Blogs</option>
+              <option value="Editorial / Outreach Only">Editorial / Outreach Only</option>
+              <option value="Protected / Manual Check">Protected / Manual Check</option>
+            </select>
             <button type="button" id="bulkApplyFilterBtn" class="bulk-clear-btn" style="padding: 0.42rem 0.8rem; font-size: 0.78rem;" onclick="applyCustomBulkFilter()">Apply Filter</button>
+            <button type="button" id="bulkDetectSubmissionBtn" class="bulk-detect-sub-btn" onclick="detectSubmissionTypesForFiltered()" title="Scan filtered URLs to classify backlink type (Profile, Blog Comment, Guest Post, Directory, Forum, Web 2.0, etc.)">
+              &#x1F50D; Detect Submission Type
+            </button>
             <button type="button" id="bulkExportFilteredBtn" class="bulk-export-filtered-btn" onclick="exportBulkResultsCsv(true)">
               Export Filtered CSV (<span id="bulkExportFilteredCount">0</span>)
             </button>
@@ -4129,6 +4323,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <th style="text-align: center;">Domain Authority (DA)</th>
                 <th style="text-align: center;">Page Authority (PA)</th>
                 <th style="text-align: center;">Spam Score</th>
+                <th style="min-width: 230px;">Submission Type / Link Policy</th>
               </tr>
             </thead>
             <tbody id="bulkResultsTableBody"></tbody>
@@ -5250,8 +5445,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     window._bulkFilterMode = 'all';
 
     function getBulkFilterCriteria() {
+      const subSel = document.getElementById('filterSubmissionType');
+      const submissionType = subSel ? (subSel.value || '') : '';
       if (window._bulkFilterMode === 'high_quality') {
-        return { minDa: 40, minPa: 40, maxSpam: 10 };
+        return { minDa: 40, minPa: 40, maxSpam: 10, submissionType: submissionType };
       }
       const minDaEl = document.getElementById('filterMinDa');
       const minPaEl = document.getElementById('filterMinPa');
@@ -5262,7 +5459,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       return {
         minDa: Number.isFinite(minDa) ? minDa : 40,
         minPa: Number.isFinite(minPa) ? minPa : 40,
-        maxSpam: Number.isFinite(maxSpam) ? maxSpam : 10
+        maxSpam: Number.isFinite(maxSpam) ? maxSpam : 10,
+        submissionType: submissionType
       };
     }
 
@@ -5270,7 +5468,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const da = Number(Number(item.lp_da_display || 0).toFixed(1));
       const pa = Number(Number(item.target_pa_display || 0).toFixed(1));
       const spam = Number(Number(item.moz_spam_score_pct ?? 100).toFixed(1));
-      return da > criteria.minDa && pa > criteria.minPa && spam < criteria.maxSpam;
+      if (!(da > criteria.minDa && pa > criteria.minPa && spam < criteria.maxSpam)) {
+        return false;
+      }
+      if (criteria.submissionType) {
+        const sp = item.submission_profile;
+        if (!sp) return false;
+        const pri = sp.primary_type || '';
+        const secs = Array.isArray(sp.secondary_types) ? sp.secondary_types : [];
+        return pri === criteria.submissionType || secs.includes(criteria.submissionType);
+      }
+      return true;
     }
 
     function updateBulkFilterUiState() {
@@ -5310,6 +5518,135 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       });
     }
 
+    function onSubmissionFilterChange() {
+      const subSel = document.getElementById('filterSubmissionType');
+      if (subSel && subSel.value && window._bulkFilterMode === 'all') {
+        window._bulkFilterMode = 'high_quality';
+      }
+      updateBulkFilterUiState();
+      const meta = window._lastBulkMeta || {};
+      renderBulkReport({
+        unique_evaluated: meta.unique_evaluated,
+        duplicates_skipped: meta.duplicates_skipped,
+        results: window._lastBulkResults || []
+      });
+    }
+
+    async function detectSubmissionTypesForFiltered() {
+      const allRows = window._lastBulkResults || [];
+      const errBanner = document.getElementById('errorBanner');
+      if (errBanner) errBanner.style.display = 'none';
+      if (!allRows.length) return;
+
+      const criteria = getBulkFilterCriteria();
+      const metricCriteria = { minDa: criteria.minDa, minPa: criteria.minPa, maxSpam: criteria.maxSpam };
+      const targetRows = allRows.filter(item => matchesBulkCriteria(item, metricCriteria));
+
+      if (!targetRows.length) {
+        if (errBanner) {
+          errBanner.textContent = `No URLs match DA > ${metricCriteria.minDa}, PA > ${metricCriteria.minPa}, and Spam < ${metricCriteria.maxSpam}% to inspect.`;
+          errBanner.style.display = 'block';
+        }
+        return;
+      }
+
+      if (window._bulkFilterMode === 'all') {
+        setBulkFilterMode('high_quality');
+      }
+
+      const btn = document.getElementById('bulkDetectSubmissionBtn');
+      const origLabel = btn ? btn.innerHTML : '';
+      if (btn) btn.disabled = true;
+
+      const rowMapByCanon = new Map();
+      for (const r of allRows) {
+        const ck = canonicalizeClientUrlKey(r.target_url || r.input_url || '');
+        if (ck) {
+          if (!rowMapByCanon.has(ck)) rowMapByCanon.set(ck, []);
+          rowMapByCanon.get(ck).push(r);
+        }
+      }
+
+      const urlList = targetRows.map(r => r.target_url || r.input_url).filter(Boolean);
+      const SUB_CHUNK = 6;
+      let doneCount = 0;
+
+      try {
+        for (let i = 0; i < urlList.length; i += SUB_CHUNK) {
+          const slice = urlList.slice(i, i + SUB_CHUNK);
+          if (btn) btn.textContent = `Scanning Type (${doneCount} / ${urlList.length})...`;
+
+          const resp = await fetch('/api/bulk-submission-check', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ urls: slice, fetch_live: true })
+          });
+          const data = await safeParseJsonResponse(resp);
+          if (!resp.ok || data.status === 'FAILED') {
+            throw new Error(data.error_message || `HTTP Error ${resp.status}`);
+          }
+
+          for (const subRes of (data.results || [])) {
+            const keys = [
+              canonicalizeClientUrlKey(subRes.input_url || ''),
+              canonicalizeClientUrlKey(subRes.target_url || '')
+            ].filter(Boolean);
+            for (const k of keys) {
+              const matchedRows = rowMapByCanon.get(k);
+              if (matchedRows) {
+                for (const m of matchedRows) {
+                  m.submission_profile = subRes;
+                }
+              }
+            }
+          }
+
+          doneCount += slice.length;
+          const meta = window._lastBulkMeta || {};
+          renderBulkReport({
+            unique_evaluated: meta.unique_evaluated,
+            duplicates_skipped: meta.duplicates_skipped,
+            results: window._lastBulkResults || []
+          });
+        }
+      } catch (subErr) {
+        if (errBanner) {
+          errBanner.textContent = `Submission Detection Error: ${subErr.message}`;
+          errBanner.style.display = 'block';
+        }
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = origLabel || '&#x1F50D; Detect Submission Type';
+        }
+      }
+    }
+
+    function _buildSubmissionCellHtml(item) {
+      const sp = item && item.submission_profile;
+      if (!sp) {
+        return `<span class="bulk-sub-pill bulk-sub-pill-muted">Not scanned yet</span>`;
+      }
+      const primary = sp.primary_type || 'Editorial / Outreach Only';
+      const hint = sp.link_type_hint || 'Unknown';
+      const secs = Array.isArray(sp.secondary_types) && sp.secondary_types.length
+        ? `Also: ${sp.secondary_types.join(', ')}`
+        : '';
+      const actionUrl = sp.action_url || item.target_url || '';
+      const ev = sp.evidence || '';
+      const isMuted = primary === 'Editorial / Outreach Only' || primary === 'Protected / Manual Check';
+      const badgeCls = isMuted ? 'bulk-sub-pill bulk-sub-pill-muted' : 'bulk-sub-pill';
+      return `
+        <div>
+          <span class="${badgeCls}">${escapeHtml(primary)}</span>
+          <span class="bulk-link-hint-pill">${escapeHtml(hint)}</span>
+        </div>
+        ${secs ? `<div style="font-size: 0.72rem; color: #475569; margin-top: 0.25rem; font-weight: 600;">${escapeHtml(secs)}</div>` : ''}
+        ${actionUrl ? `<div style="font-size: 0.72rem; margin-top: 0.2rem;"><a href="${escapeHtml(actionUrl)}" target="_blank" rel="noopener noreferrer" style="color: #4f46e5; font-weight: 600; text-decoration: none;">Open Submit Page &rarr;</a></div>` : ''}
+        ${ev ? `<div style="font-size: 0.7rem; color: #64748b; margin-top: 0.15rem;">${escapeHtml(ev)}</div>` : ''}
+      `;
+    }
+
     function _buildBulkRowHtml(item, idx) {
       const da = Number(item.lp_da_display || 0).toFixed(1);
       const pa = Number(item.target_pa_display || 0).toFixed(1);
@@ -5345,6 +5682,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           </td>
           <td style="text-align: center;">
             <span class="bulk-metric-pill ${spamClass}">${spamPct}% (${escapeHtml(risk)})</span>
+          </td>
+          <td>
+            ${_buildSubmissionCellHtml(item)}
           </td>
         </tr>
       `;
@@ -5391,7 +5731,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       safeSetText('bulkTabHqCount', String(hqCount));
       safeSetText(
         'bulkExportFilteredCount',
-        String(window._bulkFilterMode === 'custom' ? customCount : hqCount)
+        String(window._bulkFilterMode === 'custom' || activeCriteria.submissionType ? customCount : hqCount)
       );
       updateBulkFilterUiState();
 
@@ -5421,7 +5761,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         : results;
 
       if (filterActive && displayRows.length === 0 && results.length > 0) {
-        tbody.innerHTML = `<tr class="bulk-empty-filter-row"><td colspan="5" style="text-align: center; padding: 1.5rem; color: #64748b; font-weight: 600;">No URLs match DA &gt; ${activeCriteria.minDa}, PA &gt; ${activeCriteria.minPa}, and Spam &lt; ${activeCriteria.maxSpam}% yet.</td></tr>`;
+        tbody.innerHTML = `<tr class="bulk-empty-filter-row"><td colspan="6" style="text-align: center; padding: 1.5rem; color: #64748b; font-weight: 600;">No URLs match DA &gt; ${activeCriteria.minDa}, PA &gt; ${activeCriteria.minPa}, and Spam &lt; ${activeCriteria.maxSpam}%${activeCriteria.submissionType ? ' (' + escapeHtml(activeCriteria.submissionType) + ')' : ''} yet.</td></tr>`;
       } else {
         tbody.innerHTML = displayRows.map((item, idx) => _buildBulkRowHtml(item, idx)).join('');
       }
@@ -5442,9 +5782,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
         return;
       }
-      const headers = ['Rank', 'URL', 'Domain', 'Domain Authority (DA)', 'Page Authority (PA)', 'Spam Score (%)', 'Spam Risk Level'];
+      const headers = [
+        'Rank', 'URL', 'Domain', 'Domain Authority (DA)', 'Page Authority (PA)',
+        'Spam Score (%)', 'Spam Risk Level', 'Submission Type', 'Secondary Types',
+        'Submit / Action URL', 'Link Attribute Hint', 'Detection Evidence'
+      ];
       const csvLines = [headers.join(',')];
       rows.forEach((r, idx) => {
+        const sp = r.submission_profile || {};
         const line = [
           r.rank || (idx + 1),
           `"${String(r.target_url || '').replace(/"/g, '""')}"`,
@@ -5452,7 +5797,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           Number(r.lp_da_display || 0).toFixed(1),
           Number(r.target_pa_display || 0).toFixed(1),
           Number(r.moz_spam_score_pct || 1).toFixed(1),
-          `"${String(r.moz_spam_risk_level || 'Low').replace(/"/g, '""')}"`
+          `"${String(r.moz_spam_risk_level || 'Low').replace(/"/g, '""')}"`,
+          `"${String(sp.primary_type || '').replace(/"/g, '""')}"`,
+          `"${String(Array.isArray(sp.secondary_types) ? sp.secondary_types.join(' | ') : '').replace(/"/g, '""')}"`,
+          `"${String(sp.action_url || '').replace(/"/g, '""')}"`,
+          `"${String(sp.link_type_hint || '').replace(/"/g, '""')}"`,
+          `"${String(sp.evidence || '').replace(/"/g, '""')}"`
         ];
         csvLines.push(line.join(','));
       });
@@ -6088,6 +6438,39 @@ def handle_web_request(
             )
             code = int(HTTPStatus.OK) if bulk_payload.get("status") == "COMPLETED" else int(HTTPStatus.BAD_REQUEST)
             return code, "application/json; charset=utf-8", bulk_payload
+
+        if path == "/api/bulk-submission-check":
+            try:
+                body = json.loads(raw_body or "{}")
+            except json.JSONDecodeError:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Invalid JSON request body.",
+                }
+
+            raw_urls = body.get("urls")
+            if isinstance(raw_urls, str):
+                raw_urls_list = [raw_urls]
+            elif isinstance(raw_urls, list):
+                raw_urls_list = [str(u) for u in raw_urls if u is not None]
+            else:
+                raw_urls_list = []
+
+            if not raw_urls_list:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Please provide URLs for submission type detection.",
+                }
+
+            fetch_live = bool(body.get("fetch_live", True))
+            force_refresh = bool(body.get("force_refresh", False))
+            sub_payload = evaluate_bulk_submission_types(
+                raw_urls=raw_urls_list,
+                fetch_live=fetch_live,
+                force_refresh=force_refresh,
+            )
+            code = int(HTTPStatus.OK) if sub_payload.get("status") == "COMPLETED" else int(HTTPStatus.BAD_REQUEST)
+            return code, "application/json; charset=utf-8", sub_payload
 
         return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", {
             "status": "FAILED",

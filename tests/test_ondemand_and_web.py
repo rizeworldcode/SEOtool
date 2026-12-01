@@ -609,6 +609,36 @@ def test_web_ui_and_rest_api_endpoints():
     assert 'id="filterMaxSpam"' in html
     assert "matchesBulkCriteria" in html
     assert "exportBulkResultsCsv(true)" in html
+    assert 'id="bulkDetectSubmissionBtn"' in html
+    assert 'id="filterSubmissionType"' in html
+    assert "detectSubmissionTypesForFiltered" in html
+
+    # POST /api/bulk-submission-check (offline known-platform classification)
+    sub_req = json.dumps({
+        "urls": [
+            "https://reddit.com/r/seo",
+            "https://pinterest.com/rizeworld",
+            "https://slideshare.net/demo",
+            "https://vimeo.com/channels/seo",
+            "https://ibb.co/demo123",
+            "https://quora.com/profile/demo",
+            "https://medium.com/@demo",
+        ],
+        "fetch_live": False,
+    })
+    code, _, sub_res = handle_web_request(
+        "POST", "/api/bulk-submission-check", raw_body=sub_req, db_path="./data/linkpilot.db"
+    )
+    assert code == 200
+    assert sub_res["status"] == "COMPLETED"
+    sub_by_dom = {r["domain_name"]: r["primary_type"] for r in sub_res["results"]}
+    assert sub_by_dom["reddit.com"] == "Reddit / Scoop.it"
+    assert sub_by_dom["pinterest.com"] == "Pinterest / Behance"
+    assert sub_by_dom["slideshare.net"] == "PDF / Doc Submission"
+    assert sub_by_dom["vimeo.com"] == "Video Submission"
+    assert sub_by_dom["ibb.co"] == "Image Submission"
+    assert sub_by_dom["quora.com"] == "Question Answers (Q&A)"
+    assert sub_by_dom["medium.com"] == "Web 2.0 Blogs"
 
     # Verify RAM bulk cache retains >500 entries via LRU instead of clearing at 500
     from app.web.server import _RAM_BULK_CACHE, _set_ram_bulk_cache
@@ -616,6 +646,47 @@ def test_web_ui_and_rest_api_endpoints():
         _set_ram_bulk_cache(f"https://cache-lru-{idx_cache}.example/|p5_l1_a1", 9999999.0, {"domain_name": f"cache-lru-{idx_cache}.example"})
     assert "https://cache-lru-0.example/|p5_l1_a1" in _RAM_BULK_CACHE
     assert "https://cache-lru-649.example/|p5_l1_a1" in _RAM_BULK_CACHE
+
+
+def test_submission_classifier_all_18_categories():
+    """Verify deterministic classification across all 18 backlink submission types + fallbacks."""
+    from app.authority.submission_classifier import SUBMISSION_TYPES, classify_html_and_url
+
+    assert len(SUBMISSION_TYPES) == 18
+
+    cases = [
+        ("https://example-profile.com/signup", "example-profile.com", "<form action='/register'><input name='username'><input type='password'><input name='website'></form>", "Profile Creation"),
+        ("https://example-classifieds.com/post-ad", "example-classifieds.com", "<h1>Free Classifieds - Post An Ad</h1>", "Classifieds"),
+        ("https://example-qa.com/questions", "example-qa.com", "<meta name='generator' content='Question2Answer'><p>Ask a question</p>", "Question Answers (Q&A)"),
+        ("https://example-biz.com/add-business", "example-biz.com", "<form><input name='business'><input name='address'><input name='phone'><input name='website'></form>", "Business Listing"),
+        ("https://example-blog.com/blog/seo-guide", "example-blog.com", "<form id='commentform' action='/wp-comments-post.php'><textarea name='comment'></textarea><input name='url'></form>", "Blog Commenting"),
+        ("https://qwoted.com/sources", "qwoted.com", "", "Digital PR / HARO"),
+        ("https://example-forum.com/community", "example-forum.com", "<meta name='generator' content='Discourse 3.2'><p>New Topic Post Reply</p>", "Forum Participation"),
+        ("https://scoop.it/topic/seo", "scoop.it", "", "Reddit / Scoop.it"),
+        ("https://example-dir.com/submit-url", "example-dir.com", "<form><input name='category'><input name='reciprocal'><input name='website'></form>", "Directory Submission"),
+        ("https://behance.net/gallery/demo", "behance.net", "", "Pinterest / Behance"),
+        ("https://diigo.com/bookmarks", "diigo.com", "", "Social Bookmarking"),
+        ("https://example-img.com/upload-image", "example-img.com", "<form><input type='file' accept='image/png'></form>", "Image Submission"),
+        ("https://example-vid.com/upload-video", "example-vid.com", "<form><input type='file' accept='video/mp4'></form>", "Video Submission"),
+        ("https://articlesfactory.com/submit.html", "articlesfactory.com", "", "Article Submission"),
+        ("https://visual.ly/upload", "visual.ly", "", "Infographic Submission"),
+        ("https://example-docs.com/upload-document", "example-docs.com", "<form><input type='file' accept='.pdf,.ppt'></form>", "PDF / Doc Submission"),
+        ("https://example-pub.com/write-for-us", "example-pub.com", "<h1>Write for Us - Guest Post Contributor Guidelines</h1>", "Guest Posting"),
+        ("https://example.blogspot.com/", "blogspot.com", "", "Web 2.0 Blogs"),
+    ]
+    seen_cats = set()
+    for url, sb, html_doc, expected in cases:
+        res = classify_html_and_url(url, sb, html_text=html_doc, status_code=200, final_url=url)
+        assert res["primary_type"] == expected, f"Expected {expected} for {url}, got {res}"
+        seen_cats.add(res["primary_type"])
+
+    assert seen_cats == set(SUBMISSION_TYPES)
+
+    ed_res = classify_html_and_url("https://acme-saas.example/", "acme-saas.example", "<html><body><h1>Enterprise Cloud Software</h1><p>Pricing and features.</p></body></html>", 200)
+    assert ed_res["primary_type"] == "Editorial / Outreach Only"
+
+    prot_res = classify_html_and_url("https://locked.example/", "locked.example", "", 403)
+    assert prot_res["primary_type"] == "Protected / Manual Check"
 
 
 def test_footer_inside_pages():

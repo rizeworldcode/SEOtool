@@ -30,6 +30,7 @@ _MONGO_INDEXES_ENSURED: bool = False
 
 DEFAULT_DB_NAME = "linkpilot_seo"
 ENGINE_CACHE_VERSION = "LP-DA-v5.2"
+SUBMISSION_CACHE_VERSION = "LP-SUB-v1.0"
 DEFAULT_CACHE_TTL_DAYS = 7
 
 
@@ -613,6 +614,7 @@ def get_cached_bulk_urls_from_mongodb(
                 "normalized_url": 1,
                 "main_url": 1,
                 "domain_name": 1,
+                "submission_profile": 1,
                 f"profiles.{profile_key}": 1,
             },
         )
@@ -625,7 +627,7 @@ def get_cached_bulk_urls_from_mongodb(
                 continue
             if not _is_iso_fresh(prof.get("checked_at"), max_age_days=max_age_days):
                 continue
-            hits[norm_u] = {
+            hit_obj: Dict[str, Any] = {
                 "target_url": norm_u,
                 "root_url": doc.get("main_url") or "",
                 "domain_name": doc.get("domain_name") or "",
@@ -639,6 +641,17 @@ def get_cached_bulk_urls_from_mongodb(
                 "checked_at": prof.get("checked_at") or "",
                 "execution_time_ms": 1.0,
             }
+            sp = doc.get("submission_profile")
+            if isinstance(sp, dict) and sp.get("sub_cache_v") == SUBMISSION_CACHE_VERSION and _is_iso_fresh(sp.get("checked_at"), max_age_days=max_age_days):
+                hit_obj["submission_profile"] = {
+                    "primary_type": sp.get("primary_type") or "Editorial / Outreach Only",
+                    "secondary_types": list(sp.get("secondary_types") or []),
+                    "confidence": sp.get("confidence") or "Medium",
+                    "action_url": sp.get("action_url") or norm_u,
+                    "link_type_hint": sp.get("link_type_hint") or "Unknown",
+                    "evidence": sp.get("evidence") or "",
+                }
+            hits[norm_u] = hit_obj
     except Exception as e:
         logger.debug(f"MongoDB bulk cache lookup skipped: {e}")
     return hits
@@ -674,6 +687,110 @@ def save_report_to_mongodb_async(
     t = threading.Thread(
         target=save_report_to_mongodb_sync,
         args=(report_dict, profile_key),
+        daemon=True,
+    )
+    t.start()
+
+
+def get_cached_submission_types_from_mongodb(
+    normalized_urls: List[str],
+    max_age_days: int = DEFAULT_CACHE_TTL_DAYS,
+) -> Dict[str, Dict[str, Any]]:
+    """Batch lookup cached 18-category submission profiles from MongoDB `unique_urls`."""
+    db = _get_mongo_db()
+    if db is None or not normalized_urls:
+        return {}
+    hits: Dict[str, Dict[str, Any]] = {}
+    try:
+        cursor = db["unique_urls"].find(
+            {"normalized_url": {"$in": list(set(normalized_urls))}},
+            {"normalized_url": 1, "domain_name": 1, "submission_profile": 1},
+        )
+        for doc in cursor:
+            norm_u = doc.get("normalized_url")
+            sp = doc.get("submission_profile")
+            if not norm_u or not isinstance(sp, dict):
+                continue
+            if sp.get("sub_cache_v") != SUBMISSION_CACHE_VERSION:
+                continue
+            if not _is_iso_fresh(sp.get("checked_at"), max_age_days=max_age_days):
+                continue
+            hits[norm_u] = {
+                "target_url": norm_u,
+                "domain_name": doc.get("domain_name") or "",
+                "status": "COMPLETED",
+                "primary_type": sp.get("primary_type") or "Editorial / Outreach Only",
+                "secondary_types": list(sp.get("secondary_types") or []),
+                "confidence": sp.get("confidence") or "Medium",
+                "action_url": sp.get("action_url") or norm_u,
+                "link_type_hint": sp.get("link_type_hint") or "Unknown",
+                "evidence": sp.get("evidence") or "",
+                "execution_time_ms": 1.0,
+            }
+    except Exception as e:
+        logger.debug(f"MongoDB submission cache lookup skipped: {e}")
+    return hits
+
+
+def save_submission_types_to_mongodb_sync(results: List[Dict[str, Any]]) -> int:
+    """Persist detected backlink submission types onto `unique_urls` in MongoDB."""
+    if not results:
+        return 0
+    db = _get_mongo_db()
+    if db is None:
+        return 0
+    try:
+        from pymongo import UpdateOne
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        ops = []
+        seen: set[str] = set()
+        for item in results:
+            if not item or item.get("status") != "COMPLETED":
+                continue
+            dom = (item.get("domain_name") or "").strip().lower()
+            raw_u = (item.get("canonical_input_url") or item.get("target_url") or item.get("input_url") or "").strip()
+            norm_u = canonicalize_unique_url_key(raw_u, dom)
+            if not norm_u or norm_u in seen:
+                continue
+            seen.add(norm_u)
+            ops.append(
+                UpdateOne(
+                    {"normalized_url": norm_u},
+                    {
+                        "$set": {
+                            "normalized_url": norm_u,
+                            "domain_name": dom,
+                            "submission_profile": {
+                                "sub_cache_v": SUBMISSION_CACHE_VERSION,
+                                "checked_at": now_iso,
+                                "primary_type": item.get("primary_type") or "Editorial / Outreach Only",
+                                "secondary_types": list(item.get("secondary_types") or []),
+                                "confidence": item.get("confidence") or "Medium",
+                                "action_url": item.get("action_url") or norm_u,
+                                "link_type_hint": item.get("link_type_hint") or "Unknown",
+                                "evidence": item.get("evidence") or "",
+                            },
+                        }
+                    },
+                    upsert=True,
+                )
+            )
+        if ops:
+            db["unique_urls"].bulk_write(ops, ordered=False)
+        return len(ops)
+    except Exception as e:
+        logger.warning(f"MongoDB submission cache persistence failed: {e}")
+        return 0
+
+
+def save_submission_types_to_mongodb_async(results: List[Dict[str, Any]]) -> None:
+    """Background daemon writer for submission opportunity results."""
+    if not get_configured_mongo_uri() or not results:
+        return
+    t = threading.Thread(
+        target=save_submission_types_to_mongodb_sync,
+        args=(results,),
         daemon=True,
     )
     t.start()
