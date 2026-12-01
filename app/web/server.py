@@ -1422,6 +1422,123 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       border: 1px solid #fecaca;
     }
 
+    .bulk-stat-chip-hq {
+      background: #f0fdf4;
+      border-color: #bbf7d0;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+
+    .bulk-stat-chip-hq:hover {
+      background: #dcfce7;
+      transform: translateY(-1px);
+    }
+
+    .bulk-filter-bar {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 16px;
+      padding: 0.85rem 1.05rem;
+      margin-bottom: 1.15rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    .bulk-filter-tabs {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .bulk-filter-tab {
+      background: #ffffff;
+      color: #475569;
+      border: 1px solid #cbd5e1;
+      border-radius: 999px;
+      padding: 0.42rem 0.9rem;
+      font-size: 0.8rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+
+    .bulk-filter-tab:hover {
+      background: #f1f5f9;
+      color: #0f172a;
+    }
+
+    .bulk-filter-tab.active {
+      background: #0f172a;
+      color: #ffffff;
+      border-color: #0f172a;
+    }
+
+    .bulk-filter-tab-hq.active {
+      background: #15803d;
+      color: #ffffff;
+      border-color: #15803d;
+    }
+
+    .bulk-filter-inputs {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.55rem;
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: #475569;
+    }
+
+    .bulk-filter-num-input {
+      width: 56px;
+      padding: 0.34rem 0.45rem;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.8rem;
+      font-weight: 700;
+      color: #0f172a;
+      background: #ffffff;
+      text-align: center;
+    }
+
+    .bulk-export-filtered-btn {
+      background: #15803d;
+      color: #ffffff;
+      border: none;
+      border-radius: 10px;
+      padding: 0.46rem 0.9rem;
+      font-size: 0.8rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      transition: all 0.16s ease;
+    }
+
+    .bulk-export-filtered-btn:hover {
+      background: #166534;
+      transform: translateY(-1px);
+    }
+
+    .bulk-hq-badge {
+      display: inline-block;
+      margin-left: 0.45rem;
+      padding: 0.12rem 0.5rem;
+      border-radius: 999px;
+      background: #dcfce7;
+      color: #166534;
+      border: 1px solid #bbf7d0;
+      font-size: 0.68rem;
+      font-weight: 700;
+      vertical-align: middle;
+    }
+
     /* =====================================================================
        8:20 PM GRAND RIBBON-CUTTING LAUNCH COUNTDOWN & OPENING ANIMATION
        ===================================================================== */
@@ -3977,6 +4094,30 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <span class="bulk-stat-label">Average Spam Score</span>
             <span class="bulk-stat-val" id="bulkStatAvgSpam">1.0%</span>
           </div>
+          <div class="bulk-stat-chip bulk-stat-chip-hq" onclick="setBulkFilterMode('high_quality')" title="Click to filter URLs with DA &gt; 40, PA &gt; 40 &amp; Spam &lt; 10%">
+            <span class="bulk-stat-label" style="color: #166534;">High Quality (DA&gt;40, PA&gt;40, Spam&lt;10%)</span>
+            <span class="bulk-stat-val" id="bulkStatHighQuality" style="color: #15803d;">0</span>
+          </div>
+        </div>
+
+        <div id="bulkFilterBar" class="bulk-filter-bar">
+          <div class="bulk-filter-tabs">
+            <button type="button" id="bulkTabAll" class="bulk-filter-tab active" onclick="setBulkFilterMode('all')">
+              All URLs (<span id="bulkTabAllCount">0</span>)
+            </button>
+            <button type="button" id="bulkTabHq" class="bulk-filter-tab bulk-filter-tab-hq" onclick="setBulkFilterMode('high_quality')">
+              &#x2728; High Quality: DA &gt; 40, PA &gt; 40, Spam &lt; 10% (<span id="bulkTabHqCount">0</span>)
+            </button>
+          </div>
+          <div class="bulk-filter-inputs">
+            <label>DA &gt; <input type="number" id="filterMinDa" value="40" min="0" max="100" step="1" class="bulk-filter-num-input" /></label>
+            <label>PA &gt; <input type="number" id="filterMinPa" value="40" min="0" max="100" step="1" class="bulk-filter-num-input" /></label>
+            <label>Spam &lt; <input type="number" id="filterMaxSpam" value="10" min="0" max="100" step="1" class="bulk-filter-num-input" />%</label>
+            <button type="button" id="bulkApplyFilterBtn" class="bulk-clear-btn" style="padding: 0.42rem 0.8rem; font-size: 0.78rem;" onclick="applyCustomBulkFilter()">Apply Filter</button>
+            <button type="button" id="bulkExportFilteredBtn" class="bulk-export-filtered-btn" onclick="exportBulkResultsCsv(true)">
+              Export Filtered CSV (<span id="bulkExportFilteredCount">0</span>)
+            </button>
+          </div>
         </div>
 
         <div class="bulk-table-wrap">
@@ -5106,6 +5247,69 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    window._bulkFilterMode = 'all';
+
+    function getBulkFilterCriteria() {
+      if (window._bulkFilterMode === 'high_quality') {
+        return { minDa: 40, minPa: 40, maxSpam: 10 };
+      }
+      const minDaEl = document.getElementById('filterMinDa');
+      const minPaEl = document.getElementById('filterMinPa');
+      const maxSpamEl = document.getElementById('filterMaxSpam');
+      const minDa = minDaEl ? Number(minDaEl.value) : 40;
+      const minPa = minPaEl ? Number(minPaEl.value) : 40;
+      const maxSpam = maxSpamEl ? Number(maxSpamEl.value) : 10;
+      return {
+        minDa: Number.isFinite(minDa) ? minDa : 40,
+        minPa: Number.isFinite(minPa) ? minPa : 40,
+        maxSpam: Number.isFinite(maxSpam) ? maxSpam : 10
+      };
+    }
+
+    function matchesBulkCriteria(item, criteria) {
+      const da = Number(Number(item.lp_da_display || 0).toFixed(1));
+      const pa = Number(Number(item.target_pa_display || 0).toFixed(1));
+      const spam = Number(Number(item.moz_spam_score_pct ?? 100).toFixed(1));
+      return da > criteria.minDa && pa > criteria.minPa && spam < criteria.maxSpam;
+    }
+
+    function updateBulkFilterUiState() {
+      const tabAll = document.getElementById('bulkTabAll');
+      const tabHq = document.getElementById('bulkTabHq');
+      if (tabAll) tabAll.classList.toggle('active', window._bulkFilterMode === 'all');
+      if (tabHq) tabHq.classList.toggle('active', window._bulkFilterMode === 'high_quality');
+    }
+
+    function setBulkFilterMode(mode) {
+      window._bulkFilterMode = mode || 'all';
+      if (window._bulkFilterMode === 'high_quality') {
+        const minDaEl = document.getElementById('filterMinDa');
+        const minPaEl = document.getElementById('filterMinPa');
+        const maxSpamEl = document.getElementById('filterMaxSpam');
+        if (minDaEl) minDaEl.value = '40';
+        if (minPaEl) minPaEl.value = '40';
+        if (maxSpamEl) maxSpamEl.value = '10';
+      }
+      updateBulkFilterUiState();
+      const meta = window._lastBulkMeta || {};
+      renderBulkReport({
+        unique_evaluated: meta.unique_evaluated,
+        duplicates_skipped: meta.duplicates_skipped,
+        results: window._lastBulkResults || []
+      });
+    }
+
+    function applyCustomBulkFilter() {
+      window._bulkFilterMode = 'custom';
+      updateBulkFilterUiState();
+      const meta = window._lastBulkMeta || {};
+      renderBulkReport({
+        unique_evaluated: meta.unique_evaluated,
+        duplicates_skipped: meta.duplicates_skipped,
+        results: window._lastBulkResults || []
+      });
+    }
+
     function _buildBulkRowHtml(item, idx) {
       const da = Number(item.lp_da_display || 0).toFixed(1);
       const pa = Number(item.target_pa_display || 0).toFixed(1);
@@ -5117,6 +5321,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const targetUrl = item.target_url || item.input_url || '';
       const domainName = item.domain_name || '';
+      const isHq = matchesBulkCriteria(item, { minDa: 40, minPa: 40, maxSpam: 10 });
+      const hqBadge = isHq ? '<span class="bulk-hq-badge">High Quality</span>' : '';
 
       return `
         <tr>
@@ -5125,7 +5331,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <div style="font-weight: 700; color: #0f172a; word-break: break-all;">
               <a href="${escapeHtml(targetUrl)}" target="_blank" rel="noopener noreferrer" style="color: #0f172a; text-decoration: none;">
                 ${escapeHtml(targetUrl)}
-              </a>
+              </a>${hqBadge}
             </div>
             <div style="font-size: 0.78rem; color: #64748b; margin-top: 0.15rem;">
               Domain: <strong>${escapeHtml(domainName)}</strong>
@@ -5147,6 +5353,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function renderBulkReport(data, appendItems) {
       const results = data.results || [];
       window._lastBulkResults = results;
+      window._lastBulkMeta = {
+        unique_evaluated: data.unique_evaluated || results.length,
+        duplicates_skipped: data.duplicates_skipped || 0
+      };
 
       const singleSection = document.getElementById('resultsSection');
       if (singleSection) singleSection.style.display = 'none';
@@ -5160,33 +5370,78 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       safeSetText('bulkStatDuplicates', String(data.duplicates_skipped || 0));
 
       let sumDa = 0, sumPa = 0, sumSpam = 0;
+      let hqCount = 0;
+      let customCount = 0;
+      const hqPreset = { minDa: 40, minPa: 40, maxSpam: 10 };
+      const activeCriteria = getBulkFilterCriteria();
+
       results.forEach(r => {
         sumDa += Number(r.lp_da_display || 0);
         sumPa += Number(r.target_pa_display || 0);
         sumSpam += Number(r.moz_spam_score_pct || 1);
+        if (matchesBulkCriteria(r, hqPreset)) hqCount += 1;
+        if (matchesBulkCriteria(r, activeCriteria)) customCount += 1;
       });
       const count = Math.max(1, results.length);
       safeSetText('bulkStatAvgDa', (sumDa / count).toFixed(1));
       safeSetText('bulkStatAvgPa', (sumPa / count).toFixed(1));
       safeSetText('bulkStatAvgSpam', `${(sumSpam / count).toFixed(1)}%`);
+      safeSetText('bulkStatHighQuality', String(hqCount));
+      safeSetText('bulkTabAllCount', String(results.length));
+      safeSetText('bulkTabHqCount', String(hqCount));
+      safeSetText(
+        'bulkExportFilteredCount',
+        String(window._bulkFilterMode === 'custom' ? customCount : hqCount)
+      );
+      updateBulkFilterUiState();
 
       const tbody = document.getElementById('bulkResultsTableBody');
       if (!tbody) return;
 
+      const filterActive = window._bulkFilterMode !== 'all';
+
       if (Array.isArray(appendItems) && appendItems.length > 0) {
-        const baseIdx = Math.max(0, results.length - appendItems.length);
-        tbody.insertAdjacentHTML(
-          'beforeend',
-          appendItems.map((item, offset) => _buildBulkRowHtml(item, baseIdx + offset)).join('')
-        );
+        const itemsToAppend = filterActive
+          ? appendItems.filter(item => matchesBulkCriteria(item, activeCriteria))
+          : appendItems;
+        if (itemsToAppend.length > 0) {
+          const emptyRow = tbody.querySelector('tr.bulk-empty-filter-row');
+          if (emptyRow) emptyRow.remove();
+          const baseIdx = Math.max(0, results.length - appendItems.length);
+          tbody.insertAdjacentHTML(
+            'beforeend',
+            itemsToAppend.map((item, offset) => _buildBulkRowHtml(item, baseIdx + offset)).join('')
+          );
+        }
+        return;
+      }
+
+      const displayRows = filterActive
+        ? results.filter(item => matchesBulkCriteria(item, activeCriteria))
+        : results;
+
+      if (filterActive && displayRows.length === 0 && results.length > 0) {
+        tbody.innerHTML = `<tr class="bulk-empty-filter-row"><td colspan="5" style="text-align: center; padding: 1.5rem; color: #64748b; font-weight: 600;">No URLs match DA &gt; ${activeCriteria.minDa}, PA &gt; ${activeCriteria.minPa}, and Spam &lt; ${activeCriteria.maxSpam}% yet.</td></tr>`;
       } else {
-        tbody.innerHTML = results.map((item, idx) => _buildBulkRowHtml(item, idx)).join('');
+        tbody.innerHTML = displayRows.map((item, idx) => _buildBulkRowHtml(item, idx)).join('');
       }
     }
 
-    function exportBulkResultsCsv() {
-      const rows = window._lastBulkResults || [];
-      if (!rows.length) return;
+    function exportBulkResultsCsv(filteredOnly) {
+      const allRows = window._lastBulkResults || [];
+      if (!allRows.length) return;
+      const criteria = getBulkFilterCriteria();
+      const rows = filteredOnly
+        ? allRows.filter(item => matchesBulkCriteria(item, criteria))
+        : allRows;
+      if (!rows.length) {
+        const errBanner = document.getElementById('errorBanner');
+        if (errBanner) {
+          errBanner.textContent = `No URLs matched DA > ${criteria.minDa}, PA > ${criteria.minPa}, and Spam < ${criteria.maxSpam}% to export.`;
+          errBanner.style.display = 'block';
+        }
+        return;
+      }
       const headers = ['Rank', 'URL', 'Domain', 'Domain Authority (DA)', 'Page Authority (PA)', 'Spam Score (%)', 'Spam Risk Level'];
       const csvLines = [headers.join(',')];
       rows.forEach((r, idx) => {
@@ -5205,7 +5460,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `rizemetrics-bulk-authority-${new Date().toISOString().slice(0, 10)}.csv`;
+      const prefix = filteredOnly ? 'rizemetrics-filtered-hq' : 'rizemetrics-bulk-authority';
+      a.download = `${prefix}-${new Date().toISOString().slice(0, 10)}.csv`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);

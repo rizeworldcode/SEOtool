@@ -602,6 +602,13 @@ def test_web_ui_and_rest_api_endpoints():
     assert "mongodb_configured" in health
     assert "ram_bulk_cache_size" in health
     assert "_buildBulkRowHtml" in html
+    assert 'id="bulkFilterBar"' in html
+    assert 'id="bulkStatHighQuality"' in html
+    assert 'id="filterMinDa"' in html
+    assert 'id="filterMinPa"' in html
+    assert 'id="filterMaxSpam"' in html
+    assert "matchesBulkCriteria" in html
+    assert "exportBulkResultsCsv(true)" in html
 
     # Verify RAM bulk cache retains >500 entries via LRU instead of clearing at 500
     from app.web.server import _RAM_BULK_CACHE, _set_ram_bulk_cache
