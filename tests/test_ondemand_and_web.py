@@ -599,6 +599,16 @@ def test_web_ui_and_rest_api_endpoints():
     assert code == 200
     assert fresh_res["status"] == "COMPLETED"
     assert fresh_res["domain_name"] == "zoniraz.com"
+    assert "mongodb_configured" in health
+    assert "ram_bulk_cache_size" in health
+    assert "_buildBulkRowHtml" in html
+
+    # Verify RAM bulk cache retains >500 entries via LRU instead of clearing at 500
+    from app.web.server import _RAM_BULK_CACHE, _set_ram_bulk_cache
+    for idx_cache in range(650):
+        _set_ram_bulk_cache(f"https://cache-lru-{idx_cache}.example/|p5_l1_a1", 9999999.0, {"domain_name": f"cache-lru-{idx_cache}.example"})
+    assert "https://cache-lru-0.example/|p5_l1_a1" in _RAM_BULK_CACHE
+    assert "https://cache-lru-649.example/|p5_l1_a1" in _RAM_BULK_CACHE
 
 
 def test_footer_inside_pages():

@@ -120,18 +120,40 @@ def _get_mongo_db() -> Optional[Any]:
                 from pymongo import MongoClient
                 _MONGO_CLIENT = MongoClient(
                     uri,
-                    serverSelectionTimeoutMS=4000,
-                    connectTimeoutMS=4000,
-                    socketTimeoutMS=5000,
+                    serverSelectionTimeoutMS=5000,
+                    connectTimeoutMS=5000,
+                    socketTimeoutMS=15000,
                 )
                 _MONGO_URI_CACHED = uri
             except Exception as e:
-                logger.debug(f"MongoDB client initialization skipped: {e}")
+                logger.warning(f"MongoDB client initialization skipped: {e}")
                 return None
         db_name = os.environ.get("MONGODB_DB_NAME", DEFAULT_DB_NAME).strip() or DEFAULT_DB_NAME
         db_obj = _MONGO_CLIENT[db_name]
     _ensure_mongo_indexes_async(db_obj)
     return db_obj
+
+
+def get_mongo_status() -> Dict[str, Any]:
+    """Return non-secret MongoDB configuration and live connectivity diagnostics."""
+    uri = get_configured_mongo_uri()
+    configured = bool(uri)
+    connected = False
+    unique_urls_count = 0
+    if configured:
+        db = _get_mongo_db()
+        if db is not None:
+            try:
+                db.command("ping")
+                connected = True
+                unique_urls_count = int(db["unique_urls"].estimated_document_count())
+            except Exception as e:
+                logger.warning(f"MongoDB ping failed: {e}")
+    return {
+        "mongodb_configured": configured,
+        "mongodb_connected": connected,
+        "unique_urls_count": unique_urls_count,
+    }
 
 
 def save_report_to_mongodb_sync(
@@ -368,17 +390,26 @@ def save_bulk_urls_to_mongodb_sync(
     if not results:
         return 0
 
-    # Deduplicate in-memory first by canonical target_url
+    # Deduplicate in-memory first by canonical URL keys (store both input & redirected final URL)
     unique_items: Dict[str, Dict[str, Any]] = {}
     for item in results:
         if not item or item.get("status") != "COMPLETED":
             continue
         dom = (item.get("domain_name") or "").strip().lower()
-        raw_u = (item.get("target_url") or item.get("input_url") or "").strip()
-        norm_url = canonicalize_unique_url_key(raw_u, dom)
-        if not norm_url or norm_url in unique_items:
-            continue
-        unique_items[norm_url] = item
+        candidate_keys = []
+        raw_input_key = (item.get("canonical_input_url") or item.get("input_url") or "").strip()
+        raw_target_key = (item.get("target_url") or "").strip()
+        if raw_input_key:
+            ck_in = canonicalize_unique_url_key(raw_input_key, dom)
+            if ck_in:
+                candidate_keys.append(ck_in)
+        if raw_target_key:
+            ck_tgt = canonicalize_unique_url_key(raw_target_key, dom)
+            if ck_tgt and ck_tgt not in candidate_keys:
+                candidate_keys.append(ck_tgt)
+        for norm_url in candidate_keys:
+            if norm_url not in unique_items:
+                unique_items[norm_url] = item
 
     if not unique_items:
         return 0
@@ -517,7 +548,7 @@ def save_bulk_urls_to_mongodb_sync(
         logger.info(f"MongoDB bulk upserted {len(unique_items)} unique URLs")
         return len(unique_items)
     except Exception as e:
-        logger.debug(f"MongoDB bulk persistence failed: {e}")
+        logger.warning(f"MongoDB bulk persistence failed: {e}")
         return 0
 
 

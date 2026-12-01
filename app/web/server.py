@@ -26,7 +26,7 @@ import os
 import re
 import sqlite3
 import threading
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
@@ -47,6 +47,8 @@ from app.database.mongo_store import (
     canonicalize_unique_url_key,
     get_cached_bulk_urls_from_mongodb,
     get_cached_report_from_mongodb,
+    get_configured_mongo_uri,
+    get_mongo_status,
     save_bulk_urls_to_mongodb_async,
 )
 from app.web.pages import get_footer_page_html, is_footer_page
@@ -62,10 +64,28 @@ warmup_authority_datasets_async("./data/linkpilot.db")
 _HISTORY_LOCK = threading.Lock()
 _RECENT_CHECKS: Deque[Dict[str, Any]] = deque(maxlen=25)
 _RAM_REPORT_CACHE_LOCK = threading.Lock()
-_RAM_REPORT_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
-_RAM_BULK_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_RAM_REPORT_CACHE: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
+_RAM_BULK_CACHE: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
+MAX_RAM_REPORT_CACHE = 256
+MAX_RAM_BULK_CACHE = 15000
 _RAM_CACHE_TTL_SEC = 7 * 86400.0
 _LIBC_HANDLE: Any = None
+
+
+def _set_ram_report_cache(ram_key: str, ts_mono: float, value: Dict[str, Any]) -> None:
+    with _RAM_REPORT_CACHE_LOCK:
+        _RAM_REPORT_CACHE[ram_key] = (ts_mono, value)
+        _RAM_REPORT_CACHE.move_to_end(ram_key)
+        while len(_RAM_REPORT_CACHE) > MAX_RAM_REPORT_CACHE:
+            _RAM_REPORT_CACHE.popitem(last=False)
+
+
+def _set_ram_bulk_cache(bulk_key: str, ts_mono: float, value: Dict[str, Any]) -> None:
+    with _RAM_REPORT_CACHE_LOCK:
+        _RAM_BULK_CACHE[bulk_key] = (ts_mono, value)
+        _RAM_BULK_CACHE.move_to_end(bulk_key)
+        while len(_RAM_BULK_CACHE) > MAX_RAM_BULK_CACHE:
+            _RAM_BULK_CACHE.popitem(last=False)
 
 
 def _release_os_memory() -> None:
@@ -168,10 +188,7 @@ def evaluate_single_url_cached(
 
         mongo_rep = get_cached_report_from_mongodb(canon_key, profile_key=profile_key)
         if mongo_rep is not None:
-            with _RAM_REPORT_CACHE_LOCK:
-                if len(_RAM_REPORT_CACHE) >= 256:
-                    _RAM_REPORT_CACHE.clear()
-                _RAM_REPORT_CACHE[ram_key] = (now_mono, mongo_rep)
+            _set_ram_report_cache(ram_key, now_mono, mongo_rep)
             out_dict = dict(mongo_rep)
             out_dict["query_input"] = raw_url
             record_check_in_history_dict(out_dict)
@@ -188,29 +205,25 @@ def evaluate_single_url_cached(
     rep_dict = report.to_dict()
 
     if report.status == "COMPLETED" and canon_key:
-        with _RAM_REPORT_CACHE_LOCK:
-            if len(_RAM_REPORT_CACHE) >= 40:
-                _RAM_REPORT_CACHE.clear()
-            _RAM_REPORT_CACHE[ram_key] = (now_mono, rep_dict)
-            if len(_RAM_BULK_CACHE) >= 500:
-                _RAM_BULK_CACHE.clear()
-            _RAM_BULK_CACHE[f"{canon_key}|{profile_key}"] = (
-                now_mono,
-                {
-                    "target_url": report.target_url or canon_key,
-                    "root_url": report.root_url,
-                    "domain_name": report.domain_name,
-                    "status": "COMPLETED",
-                    "error_message": None,
-                    "lp_da_display": round(float(report.lp_da_display or 0.0), 1),
-                    "target_pa_display": round(float(report.target_pa_display or 0.0), 1),
-                    "moz_spam_score_pct": round(float(report.moz_spam_score_pct or 1.0), 1),
-                    "moz_spam_risk_level": report.moz_spam_risk_level or "Low",
-                    "authority_tier": report.authority_tier or "Standard",
-                    "checked_at": report.checked_at,
-                    "execution_time_ms": round(float(report.execution_time_ms or 0.0), 1),
-                },
-            )
+        _set_ram_report_cache(ram_key, now_mono, rep_dict)
+        _compact_bulk = {
+            "target_url": report.target_url or canon_key,
+            "root_url": report.root_url,
+            "domain_name": report.domain_name,
+            "status": "COMPLETED",
+            "error_message": None,
+            "lp_da_display": round(float(report.lp_da_display or 0.0), 1),
+            "target_pa_display": round(float(report.target_pa_display or 0.0), 1),
+            "moz_spam_score_pct": round(float(report.moz_spam_score_pct or 1.0), 1),
+            "moz_spam_risk_level": report.moz_spam_risk_level or "Low",
+            "authority_tier": report.authority_tier or "Standard",
+            "checked_at": report.checked_at,
+            "execution_time_ms": round(float(report.execution_time_ms or 0.0), 1),
+        }
+        _set_ram_bulk_cache(f"{canon_key}|{profile_key}", now_mono, _compact_bulk)
+        final_ck = canonicalize_unique_url_key(report.target_url or "", report.domain_name or "")
+        if final_ck and final_ck != canon_key:
+            _set_ram_bulk_cache(f"{final_ck}|{profile_key}", now_mono, _compact_bulk)
     return rep_dict
 
 
@@ -314,11 +327,9 @@ def check_bulk_cache_only(
             batch_slice = missing_canon_urls[offset : offset + 250]
             mongo_hits = get_cached_bulk_urls_from_mongodb(batch_slice, profile_key=profile_key)
             if mongo_hits:
-                with _RAM_REPORT_CACHE_LOCK:
-                    for ck, cval in mongo_hits.items():
-                        cached_by_canon[ck] = cval
-                        if len(_RAM_BULK_CACHE) < 500:
-                            _RAM_BULK_CACHE[f"{ck}|{profile_key}"] = (now_mono, cval)
+                for ck, cval in mongo_hits.items():
+                    cached_by_canon[ck] = cval
+                    _set_ram_bulk_cache(f"{ck}|{profile_key}", now_mono, cval)
 
     cached_results: List[Dict[str, Any]] = []
     uncached_urls: List[str] = []
@@ -419,11 +430,9 @@ def evaluate_bulk_urls(
         if missing_canon_urls:
             mongo_hits = get_cached_bulk_urls_from_mongodb(missing_canon_urls, profile_key=profile_key)
             if mongo_hits:
-                with _RAM_REPORT_CACHE_LOCK:
-                    for ck, cval in mongo_hits.items():
-                        cached_by_canon[ck] = cval
-                        if len(_RAM_BULK_CACHE) < 2048:
-                            _RAM_BULK_CACHE[f"{ck}|{profile_key}"] = (now_mono, cval)
+                for ck, cval in mongo_hits.items():
+                    cached_by_canon[ck] = cval
+                    _set_ram_bulk_cache(f"{ck}|{profile_key}", now_mono, cval)
 
     uncached_targets = [t for t in capped_targets if t[1] not in cached_by_canon]
     freshly_evaluated: Dict[str, Dict[str, Any]] = {}
@@ -445,6 +454,7 @@ def evaluate_bulk_urls(
             record_check_in_history(rep)
             res_obj = {
                 "input_url": raw_u,
+                "canonical_input_url": norm_target_url,
                 "target_url": rep.target_url or norm_target_url,
                 "root_url": rep.root_url or norm_root_url,
                 "domain_name": rep.domain_name or site_boundary,
@@ -483,10 +493,13 @@ def evaluate_bulk_urls(
             for c_key, eval_res in pool.map(_eval_single, uncached_targets):
                 freshly_evaluated[c_key] = eval_res
                 if eval_res.get("status") == "COMPLETED":
-                    with _RAM_REPORT_CACHE_LOCK:
-                        if len(_RAM_BULK_CACHE) >= 500:
-                            _RAM_BULK_CACHE.clear()
-                        _RAM_BULK_CACHE[f"{c_key}|{profile_key}"] = (now_mono, eval_res)
+                    _set_ram_bulk_cache(f"{c_key}|{profile_key}", now_mono, eval_res)
+                    final_ck = canonicalize_unique_url_key(
+                        eval_res.get("target_url") or "",
+                        eval_res.get("domain_name") or "",
+                    )
+                    if final_ck and final_ck != c_key:
+                        _set_ram_bulk_cache(f"{final_ck}|{profile_key}", now_mono, eval_res)
 
         # Persist newly evaluated unique URLs to MongoDB asynchronously
         save_bulk_urls_to_mongodb_async(list(freshly_evaluated.values()), profile_key=profile_key)
@@ -4940,8 +4953,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       try {
         // Step 1: Fast 250-URL MongoDB + RAM pre-check (instant <0.2s hits when Fresh Live Check is OFF)
-        if (!forceRefresh && uniqueUrls.length > 4) {
-          safeSetText('loadingStepTitle', `Checking MongoDB 7-Day Cache for ${uniqueUrls.length} URLs...`);
+        if (!forceRefresh && uniqueUrls.length >= 2) {
+          safeSetText('loadingStepTitle', `Checking 7-Day Cache for ${uniqueUrls.length} URLs...`);
           safeSetText('loadingStepSub', 'Loading previously verified URLs instantly before live crawling remaining domains...');
           const preRemaining = [];
           for (let pIdx = 0; pIdx < uniqueUrls.length; pIdx += 250) {
@@ -4967,11 +4980,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 if (Array.isArray(preData.uncached_urls)) {
                   preRemaining.push(...preData.uncached_urls);
                 }
-                renderBulkReport({
-                  unique_evaluated: aggregatedResults.length,
-                  duplicates_skipped: duplicatesSkipped,
-                  results: aggregatedResults
-                });
+                if (cachedRows.length > 0) {
+                  renderBulkReport({
+                    unique_evaluated: aggregatedResults.length,
+                    duplicates_skipped: duplicatesSkipped,
+                    results: aggregatedResults
+                  }, cachedRows);
+                }
               } else {
                 preRemaining.push(...preSlice);
               }
@@ -5069,7 +5084,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             unique_evaluated: aggregatedResults.length,
             duplicates_skipped: duplicatesSkipped,
             results: aggregatedResults
-          });
+          }, batchItems);
         }
 
         loadHistory();
@@ -5091,7 +5106,45 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    function renderBulkReport(data) {
+    function _buildBulkRowHtml(item, idx) {
+      const da = Number(item.lp_da_display || 0).toFixed(1);
+      const pa = Number(item.target_pa_display || 0).toFixed(1);
+      const spamPct = Number(item.moz_spam_score_pct || 1).toFixed(1);
+      const risk = item.moz_spam_risk_level || 'Low';
+      let spamClass = 'bulk-pill-spam-low';
+      if (risk === 'High') spamClass = 'bulk-pill-spam-high';
+      else if (risk === 'Medium') spamClass = 'bulk-pill-spam-med';
+
+      const targetUrl = item.target_url || item.input_url || '';
+      const domainName = item.domain_name || '';
+
+      return `
+        <tr>
+          <td style="font-weight: 700; color: #64748b;">${item.rank || (idx + 1)}</td>
+          <td>
+            <div style="font-weight: 700; color: #0f172a; word-break: break-all;">
+              <a href="${escapeHtml(targetUrl)}" target="_blank" rel="noopener noreferrer" style="color: #0f172a; text-decoration: none;">
+                ${escapeHtml(targetUrl)}
+              </a>
+            </div>
+            <div style="font-size: 0.78rem; color: #64748b; margin-top: 0.15rem;">
+              Domain: <strong>${escapeHtml(domainName)}</strong>
+            </div>
+          </td>
+          <td style="text-align: center;">
+            <span class="bulk-metric-pill bulk-pill-da">${da}</span>
+          </td>
+          <td style="text-align: center;">
+            <span class="bulk-metric-pill bulk-pill-pa">${pa}</span>
+          </td>
+          <td style="text-align: center;">
+            <span class="bulk-metric-pill ${spamClass}">${spamPct}% (${escapeHtml(risk)})</span>
+          </td>
+        </tr>
+      `;
+    }
+
+    function renderBulkReport(data, appendItems) {
       const results = data.results || [];
       window._lastBulkResults = results;
 
@@ -5120,43 +5173,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const tbody = document.getElementById('bulkResultsTableBody');
       if (!tbody) return;
 
-      tbody.innerHTML = results.map((item, idx) => {
-        const da = Number(item.lp_da_display || 0).toFixed(1);
-        const pa = Number(item.target_pa_display || 0).toFixed(1);
-        const spamPct = Number(item.moz_spam_score_pct || 1).toFixed(1);
-        const risk = item.moz_spam_risk_level || 'Low';
-        let spamClass = 'bulk-pill-spam-low';
-        if (risk === 'High') spamClass = 'bulk-pill-spam-high';
-        else if (risk === 'Medium') spamClass = 'bulk-pill-spam-med';
-
-        const targetUrl = item.target_url || item.input_url || '';
-        const domainName = item.domain_name || '';
-
-        return `
-          <tr>
-            <td style="font-weight: 700; color: #64748b;">${item.rank || (idx + 1)}</td>
-            <td>
-              <div style="font-weight: 700; color: #0f172a; word-break: break-all;">
-                <a href="${escapeHtml(targetUrl)}" target="_blank" rel="noopener noreferrer" style="color: #0f172a; text-decoration: none;">
-                  ${escapeHtml(targetUrl)}
-                </a>
-              </div>
-              <div style="font-size: 0.78rem; color: #64748b; margin-top: 0.15rem;">
-                Domain: <strong>${escapeHtml(domainName)}</strong>
-              </div>
-            </td>
-            <td style="text-align: center;">
-              <span class="bulk-metric-pill bulk-pill-da">${da}</span>
-            </td>
-            <td style="text-align: center;">
-              <span class="bulk-metric-pill bulk-pill-pa">${pa}</span>
-            </td>
-            <td style="text-align: center;">
-              <span class="bulk-metric-pill ${spamClass}">${spamPct}% (${escapeHtml(risk)})</span>
-            </td>
-          </tr>
-        `;
-      }).join('');
+      if (Array.isArray(appendItems) && appendItems.length > 0) {
+        const baseIdx = Math.max(0, results.length - appendItems.length);
+        tbody.insertAdjacentHTML(
+          'beforeend',
+          appendItems.map((item, offset) => _buildBulkRowHtml(item, baseIdx + offset)).join('')
+        );
+      } else {
+        tbody.innerHTML = results.map((item, idx) => _buildBulkRowHtml(item, idx)).join('');
+      }
     }
 
     function exportBulkResultsCsv() {
@@ -5658,12 +5683,18 @@ def handle_web_request(
                     return int(HTTPStatus.OK), "image/png", lf.read()
 
         if path == "/api/health":
-            return int(HTTPStatus.OK), "application/json; charset=utf-8", {
+            deep_check = (query.get("deep") or ["false"])[0].lower() in ("true", "1", "yes")
+            health_payload: Dict[str, Any] = {
                 "status": "ok",
                 "service": "LinkPilot AI On-Demand DA/PA Engine",
                 "algorithm_version": "LP-DA-v1.0.0",
                 "db_exists": os.path.exists(db_path),
+                "mongodb_configured": bool(get_configured_mongo_uri()),
+                "ram_bulk_cache_size": len(_RAM_BULK_CACHE),
             }
+            if deep_check:
+                health_payload.update(get_mongo_status())
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", health_payload
 
         if path == "/api/domains":
             domains = get_known_db_domains(db_path)
