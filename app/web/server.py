@@ -376,7 +376,7 @@ def evaluate_bulk_urls(
             }
 
     if uncached_targets:
-        max_workers = min(6, max(1, len(uncached_targets)))
+        max_workers = min(3, max(1, len(uncached_targets)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             for c_key, eval_res in pool.map(_eval_single, uncached_targets):
                 freshly_evaluated[c_key] = eval_res
@@ -4808,8 +4808,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       errBanner.style.display = 'none';
       document.getElementById('resultsSection').style.display = 'none';
 
-      const CHUNK_SIZE = 6;
-      const CONCURRENT_BATCHES = 2;
+      const CHUNK_SIZE = 3;
+      const CONCURRENT_BATCHES = 1;
       const chunks = [];
       for (let i = 0; i < uniqueUrls.length; i += CHUNK_SIZE) {
         chunks.push(uniqueUrls.slice(i, i + CHUNK_SIZE));
@@ -4826,7 +4826,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       async function evaluateChunkWithRetry(chunk) {
         let lastChunkErr = null;
-        for (let attempt = 1; attempt <= 2; attempt++) {
+        const retryDelays = [1500, 4000];
+        for (let attempt = 1; attempt <= 3; attempt++) {
           try {
             const resp = await fetch('/api/bulk-check', {
               method: 'POST',
@@ -4845,8 +4846,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             return parsed;
           } catch (batchErr) {
             lastChunkErr = batchErr;
-            if (attempt === 1) {
-              await new Promise(res => setTimeout(res, 1000));
+            if (attempt <= retryDelays.length) {
+              safeSetText('loadingStepSub', `Server busy — retrying batch automatically (attempt ${attempt + 1} of 3)...`);
+              await new Promise(res => setTimeout(res, retryDelays[attempt - 1]));
             }
           }
         }
@@ -4862,7 +4864,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           );
           safeSetText(
             'loadingStepSub',
-            `Evaluating ${Math.min(uniqueUrls.length - aggregatedResults.length, CHUNK_SIZE * waveChunks.length)} URLs in parallel (Wayback CDX + ${maxPages}-Page Graph + MongoDB Sync)...`
+            `Evaluating batch ${waveStart + 1} of ${chunks.length} (Wayback CDX + ${maxPages}-Page Graph + MongoDB Sync)...`
           );
 
           const waveOutputs = await Promise.all(waveChunks.map(c => evaluateChunkWithRetry(c)));

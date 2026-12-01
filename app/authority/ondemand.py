@@ -77,7 +77,7 @@ from app.authority.pagerank import (
 )
 from app.processors.html_processor import HTMLProcessor, ParsedHTMLMetadata
 from app.processors.link_extractor import ExtractedLinkOccurrence, LinkExtractor
-from app.security.ssrf_guard import SSRFSecurityViolation, create_safe_httpx_client
+from app.security.ssrf_guard import SSRFSecurityViolation, create_safe_httpx_client, validate_url_safety
 
 
 # ==============================================================================
@@ -2026,7 +2026,14 @@ class OnDemandAuthorityAnalyzer:
     ) -> Optional[Tuple[CrawledPageSummary, List[ExtractedLinkOccurrence], str]]:
         client = self._create_http_client(timeout=self.http_timeout)
         t0 = time.perf_counter()
+        initial_url_safe = False
+        soup = None
         try:
+            # Verify the requested URL itself before making any HTTP call.
+            # Genuine SSRF on user-supplied private/loopback targets must fail immediately.
+            validate_url_safety(url)
+            initial_url_safe = True
+
             resp = client.get(url, timeout=self.http_timeout)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             content_type = resp.headers.get("content-type", "").lower()
@@ -2037,6 +2044,10 @@ class OnDemandAuthorityAnalyzer:
                 return None
             if resp.status_code >= 400:
                 return None
+
+            # Cap HTML parse size to 1.2MB to protect 512MB containers from huge inline-data pages
+            if len(html_text) > 1_200_000:
+                html_text = html_text[:1_200_000]
 
             final_raw_url = str(resp.url)
             norm_res = CanonicalURLNormalizer.normalize_url(final_raw_url)
@@ -2374,15 +2385,26 @@ class OnDemandAuthorityAnalyzer:
             return summary, links, final_norm_url
 
         except SSRFSecurityViolation as ssrf_err:
-            # Real private/loopback IP SSRF blocks must fail fast; DNS failures on
-            # unreachable/offline domains fall back gracefully to local/archive/cache.
-            if "resolves to blocked IP" in str(ssrf_err) or "Forbidden or missing scheme" in str(ssrf_err):
+            # Real private/loopback IP SSRF on initial user seed target must fail fast.
+            # Blocked redirects or internal subpage SSRF traps should return None so
+            # valid public domains (e.g. from Tranco/Majestic/Wayback) still score properly.
+            if (
+                not initial_url_safe
+                and is_seed_page
+                and ("resolves to blocked IP" in str(ssrf_err) or "Forbidden or missing scheme" in str(ssrf_err))
+            ):
                 raise
-            logger.debug(f"Live fetch DNS/network unavailable for {url}: {ssrf_err}")
+            logger.debug(f"Live fetch SSRF/DNS skipped for {url}: {ssrf_err}")
             return None
         except Exception as e:
             logger.debug(f"Live fetch for {url} did not succeed: {e}")
             return None
+        finally:
+            if soup is not None:
+                try:
+                    soup.decompose()
+                except Exception:
+                    pass
 
     def _run_mini_crawler(
         self, target_url: str, root_url: str, site_boundary: str
@@ -2706,7 +2728,7 @@ class OnDemandAuthorityAnalyzer:
                 except Exception:
                     pass
 
-            if self._custom_client is None and not self.bulk_fast_mode:
+            if self._custom_client is None:
                 with ThreadPoolExecutor(max_workers=4) as arch_pool:
                     futs = [
                         arch_pool.submit(_fetch_cdx_blocks),
@@ -2719,12 +2741,6 @@ class OnDemandAuthorityAnalyzer:
                             f.result()
                         except Exception:
                             pass
-            elif self.bulk_fast_mode:
-                # Run full archive + CommonCrawl signals sequentially on Keep-Alive socket (100% score fidelity, zero nested threads)
-                _fetch_cdx_blocks()
-                _fetch_cdx_history()
-                _fetch_target_subpage_cdx()
-                _fetch_common_crawl()
             else:
                 _fetch_cdx_blocks()
                 _fetch_cdx_history()
@@ -3032,10 +3048,10 @@ class OnDemandAuthorityAnalyzer:
         parsed_target = urlsplit(target_url)
         hostname = (parsed_target.hostname or site_boundary).lower()
 
-        # Gather multi-source public telemetry (Zero API Keys) & merge into Monotonic Cache
+        # Gather multi-source public telemetry (Zero API Keys) concurrently & merge into Monotonic Cache
         try:
             local_data = self._load_local_db_signals(site_boundary)
-            if self._custom_client is None and not self.bulk_fast_mode and (self.enable_live_crawl or self.enable_archive_lookup):
+            if self._custom_client is None and (self.enable_live_crawl or self.enable_archive_lookup):
                 with ThreadPoolExecutor(max_workers=3) as telemetry_pool:
                     fut_live = telemetry_pool.submit(self._run_mini_crawler, target_url, root_url, site_boundary)
                     fut_arch = telemetry_pool.submit(self._query_archive_telemetry, target_url, root_url, site_boundary)
@@ -3467,7 +3483,8 @@ class OnDemandAuthorityAnalyzer:
 
         # Discover real external websites where backlinks to the tested domain are built
         # (Yahoo Web Index + Hacker News Algolia + Wikipedia Search, zero API keys)
-        if self.enable_archive_lookup and site_boundary and self._custom_client is None:
+        # Run in single-URL explorer mode; skip slow external search scraping in bulk mode (DA/PA/Spam are already exact)
+        if self.enable_archive_lookup and site_boundary and self._custom_client is None and not self.bulk_fast_mode:
             from urllib.parse import unquote
             pub_client = httpx.Client(
                 timeout=6.0,
