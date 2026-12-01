@@ -54,11 +54,16 @@ class LinkExtractor:
     """Extracts all outbound links and link occurrences from an HTML document."""
 
     @staticmethod
-    def extract_links(html_content: str, source_url: str) -> List[ExtractedLinkOccurrence]:
-        if not html_content:
+    def extract_links(
+        html_content: str,
+        source_url: str,
+        soup: Optional[BeautifulSoup] = None,
+    ) -> List[ExtractedLinkOccurrence]:
+        if not html_content and soup is None:
             return []
 
-        soup = BeautifulSoup(html_content, "lxml")
+        if soup is None:
+            soup = BeautifulSoup(html_content, "lxml")
         occurrences: List[ExtractedLinkOccurrence] = []
         source_parsed = urlparse(source_url)
         source_domain = source_parsed.hostname.lower() if source_parsed.hostname else ""

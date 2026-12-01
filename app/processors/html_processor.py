@@ -22,11 +22,12 @@ class HTMLProcessor:
     """Extracts structured document metadata from HTML strings."""
 
     @staticmethod
-    def parse_metadata(html_content: str) -> ParsedHTMLMetadata:
-        if not html_content:
+    def parse_metadata(html_content: str, soup: Optional[BeautifulSoup] = None) -> ParsedHTMLMetadata:
+        if not html_content and soup is None:
             return ParsedHTMLMetadata()
 
-        soup = BeautifulSoup(html_content, "lxml")
+        if soup is None:
+            soup = BeautifulSoup(html_content, "lxml")
 
         # 1. Page Title
         title = None

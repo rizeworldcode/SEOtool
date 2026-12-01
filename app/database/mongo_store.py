@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 from loguru import logger
@@ -28,6 +28,16 @@ _MONGO_CLIENT: Any = None
 _MONGO_URI_CACHED: Optional[str] = None
 
 DEFAULT_DB_NAME = "linkpilot_seo"
+ENGINE_CACHE_VERSION = "LP-DA-v5.2"
+DEFAULT_CACHE_TTL_DAYS = 7
+
+
+def build_options_profile_key(
+    max_internal_pages: int = 5,
+    enable_live_crawl: bool = True,
+    enable_archive_lookup: bool = True,
+) -> str:
+    return f"p{int(max_internal_pages)}_l{int(bool(enable_live_crawl))}_a{int(bool(enable_archive_lookup))}"
 
 
 def canonicalize_unique_url_key(url: str, fallback_domain: str = "") -> str:
@@ -98,7 +108,10 @@ def _get_mongo_db() -> Optional[Any]:
         return _MONGO_CLIENT[db_name]
 
 
-def save_report_to_mongodb_sync(report_dict: Dict[str, Any]) -> bool:
+def save_report_to_mongodb_sync(
+    report_dict: Dict[str, Any],
+    profile_key: Optional[str] = None,
+) -> bool:
     """
     Persist an OnDemandAuthorityReport dictionary into MongoDB collections:
       - `domains`: Upsert by `domain_name` (stores main URL, all page URLs, DA, PA, Spam Score).
@@ -232,7 +245,19 @@ def save_report_to_mongodb_sync(report_dict: Dict[str, Any]) -> bool:
         if page_ops:
             db["pages"].bulk_write(page_ops, ordered=False)
 
-        # 3. Upsert Unique URL in `unique_urls` & `check_history` (Never insert duplicate URLs)
+        # 3. Upsert Unique URL in `unique_urls`, `check_history`, and exact `report_cache`
+        profile_fields: Dict[str, Any] = {}
+        if profile_key:
+            profile_fields[f"profiles.{profile_key}"] = {
+                "engine_cache_v": ENGINE_CACHE_VERSION,
+                "checked_at": now_iso,
+                "lp_da_display": report_dict.get("lp_da_display"),
+                "target_pa_display": report_dict.get("target_pa_display"),
+                "moz_spam_score_pct": report_dict.get("moz_spam_score_pct"),
+                "moz_spam_risk_level": report_dict.get("moz_spam_risk_level"),
+                "authority_tier": report_dict.get("authority_tier"),
+            }
+
         if target_url:
             db["unique_urls"].update_one(
                 {"normalized_url": target_url},
@@ -246,12 +271,31 @@ def save_report_to_mongodb_sync(report_dict: Dict[str, Any]) -> bool:
                         "target_pa_display": report_dict.get("target_pa_display"),
                         "moz_spam_score_pct": report_dict.get("moz_spam_score_pct"),
                         "moz_spam_risk_level": report_dict.get("moz_spam_risk_level"),
+                        "authority_tier": report_dict.get("authority_tier"),
+                        "engine_cache_v": ENGINE_CACHE_VERSION,
                         "last_checked_at": now_iso,
+                        **profile_fields,
                     },
                     "$setOnInsert": {"first_seen_at": now_iso},
                 },
                 upsert=True,
             )
+
+            if profile_key:
+                cache_doc_id = f"{target_url}|{profile_key}"
+                db["report_cache"].update_one(
+                    {"_id": cache_doc_id},
+                    {
+                        "$set": {
+                            "normalized_url": target_url,
+                            "profile_key": profile_key,
+                            "engine_cache_v": ENGINE_CACHE_VERSION,
+                            "checked_at": now_iso,
+                            "report": report_dict,
+                        }
+                    },
+                    upsert=True,
+                )
 
         db["check_history"].update_one(
             {"target_url": target_url or root_url},
@@ -284,7 +328,10 @@ def save_report_to_mongodb_sync(report_dict: Dict[str, Any]) -> bool:
         return False
 
 
-def save_bulk_urls_to_mongodb_sync(results: List[Dict[str, Any]]) -> int:
+def save_bulk_urls_to_mongodb_sync(
+    results: List[Dict[str, Any]],
+    profile_key: Optional[str] = None,
+) -> int:
     """
     Persist a batch of evaluated bulk URL items into MongoDB with strict uniqueness:
       - Deduplicates by normalized `target_url` before writing.
@@ -332,6 +379,18 @@ def save_bulk_urls_to_mongodb_sync(results: List[Dict[str, Any]]) -> int:
             spam_pct = item.get("moz_spam_score_pct")
             spam_risk = item.get("moz_spam_risk_level")
 
+            profile_fields: Dict[str, Any] = {}
+            if profile_key:
+                profile_fields[f"profiles.{profile_key}"] = {
+                    "engine_cache_v": ENGINE_CACHE_VERSION,
+                    "checked_at": now_iso,
+                    "lp_da_display": da_val,
+                    "target_pa_display": pa_val,
+                    "moz_spam_score_pct": spam_pct,
+                    "moz_spam_risk_level": spam_risk,
+                    "authority_tier": item.get("authority_tier") or "Standard",
+                }
+
             unique_url_ops.append(
                 UpdateOne(
                     {"normalized_url": norm_url},
@@ -345,7 +404,10 @@ def save_bulk_urls_to_mongodb_sync(results: List[Dict[str, Any]]) -> int:
                             "target_pa_display": pa_val,
                             "moz_spam_score_pct": spam_pct,
                             "moz_spam_risk_level": spam_risk,
+                            "authority_tier": item.get("authority_tier") or "Standard",
+                            "engine_cache_v": ENGINE_CACHE_VERSION,
                             "last_checked_at": now_iso,
+                            **profile_fields,
                         },
                         "$setOnInsert": {"first_seen_at": now_iso},
                     },
@@ -433,7 +495,102 @@ def save_bulk_urls_to_mongodb_sync(results: List[Dict[str, Any]]) -> int:
         return 0
 
 
-def save_bulk_urls_to_mongodb_async(results: List[Dict[str, Any]]) -> None:
+def _is_iso_fresh(iso_str: Optional[str], max_age_days: int = DEFAULT_CACHE_TTL_DAYS) -> bool:
+    if not iso_str or not isinstance(iso_str, str):
+        return False
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt) <= timedelta(days=max_age_days)
+    except Exception:
+        return False
+
+
+def get_cached_report_from_mongodb(
+    normalized_url: str,
+    profile_key: str,
+    max_age_days: int = DEFAULT_CACHE_TTL_DAYS,
+) -> Optional[Dict[str, Any]]:
+    """
+    Look up a complete, exact `OnDemandAuthorityReport` dictionary from MongoDB `report_cache`
+    matching the exact URL, crawler options profile_key, and current ENGINE_CACHE_VERSION.
+    """
+    db = _get_mongo_db()
+    if db is None or not normalized_url or not profile_key:
+        return None
+    try:
+        doc = db["report_cache"].find_one({"_id": f"{normalized_url}|{profile_key}"})
+        if not doc:
+            return None
+        if doc.get("engine_cache_v") != ENGINE_CACHE_VERSION:
+            return None
+        if not _is_iso_fresh(doc.get("checked_at"), max_age_days=max_age_days):
+            return None
+        rep = doc.get("report")
+        if isinstance(rep, dict) and rep.get("status") == "COMPLETED":
+            return rep
+    except Exception as e:
+        logger.debug(f"MongoDB report_cache lookup skipped: {e}")
+    return None
+
+
+def get_cached_bulk_urls_from_mongodb(
+    normalized_urls: List[str],
+    profile_key: str,
+    max_age_days: int = DEFAULT_CACHE_TTL_DAYS,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Batch lookup previously evaluated URLs from MongoDB `unique_urls` in a single `$in` query.
+    Only returns entries evaluated with the exact `profile_key` and `ENGINE_CACHE_VERSION`
+    within `max_age_days` so scores are 100% identical and accurate.
+    """
+    db = _get_mongo_db()
+    if db is None or not normalized_urls or not profile_key:
+        return {}
+    hits: Dict[str, Dict[str, Any]] = {}
+    try:
+        cursor = db["unique_urls"].find(
+            {"normalized_url": {"$in": list(set(normalized_urls))}},
+            {
+                "normalized_url": 1,
+                "main_url": 1,
+                "domain_name": 1,
+                f"profiles.{profile_key}": 1,
+            },
+        )
+        for doc in cursor:
+            norm_u = doc.get("normalized_url")
+            prof = (doc.get("profiles") or {}).get(profile_key)
+            if not norm_u or not isinstance(prof, dict):
+                continue
+            if prof.get("engine_cache_v") != ENGINE_CACHE_VERSION:
+                continue
+            if not _is_iso_fresh(prof.get("checked_at"), max_age_days=max_age_days):
+                continue
+            hits[norm_u] = {
+                "target_url": norm_u,
+                "root_url": doc.get("main_url") or "",
+                "domain_name": doc.get("domain_name") or "",
+                "status": "COMPLETED",
+                "error_message": None,
+                "lp_da_display": round(float(prof.get("lp_da_display") or 0.0), 1),
+                "target_pa_display": round(float(prof.get("target_pa_display") or 0.0), 1),
+                "moz_spam_score_pct": round(float(prof.get("moz_spam_score_pct") or 1.0), 1),
+                "moz_spam_risk_level": prof.get("moz_spam_risk_level") or "Low",
+                "authority_tier": prof.get("authority_tier") or "Standard",
+                "checked_at": prof.get("checked_at") or "",
+                "execution_time_ms": 1.0,
+            }
+    except Exception as e:
+        logger.debug(f"MongoDB bulk cache lookup skipped: {e}")
+    return hits
+
+
+def save_bulk_urls_to_mongodb_async(
+    results: List[Dict[str, Any]],
+    profile_key: Optional[str] = None,
+) -> None:
     """
     Fire-and-forget background thread to persist unique bulk URLs into MongoDB.
     """
@@ -441,13 +598,16 @@ def save_bulk_urls_to_mongodb_async(results: List[Dict[str, Any]]) -> None:
         return
     t = threading.Thread(
         target=save_bulk_urls_to_mongodb_sync,
-        args=(results,),
+        args=(results, profile_key),
         daemon=True,
     )
     t.start()
 
 
-def save_report_to_mongodb_async(report_dict: Dict[str, Any]) -> None:
+def save_report_to_mongodb_async(
+    report_dict: Dict[str, Any],
+    profile_key: Optional[str] = None,
+) -> None:
     """
     Fire-and-forget background thread to persist the DA/PA report & all page URLs
     into MongoDB without delaying the Web UI or CLI response.
@@ -456,7 +616,7 @@ def save_report_to_mongodb_async(report_dict: Dict[str, Any]) -> None:
         return
     t = threading.Thread(
         target=save_report_to_mongodb_sync,
-        args=(report_dict,),
+        args=(report_dict, profile_key),
         daemon=True,
     )
     t.start()

@@ -41,7 +41,10 @@ from app.authority.ondemand import (
     warmup_authority_datasets_async,
 )
 from app.database.mongo_store import (
+    build_options_profile_key,
     canonicalize_unique_url_key,
+    get_cached_bulk_urls_from_mongodb,
+    get_cached_report_from_mongodb,
     save_bulk_urls_to_mongodb_async,
 )
 from app.web.pages import get_footer_page_html, is_footer_page
@@ -51,18 +54,48 @@ warmup_authority_datasets_async("./data/linkpilot.db")
 
 
 # ==============================================================================
-# IN-MEMORY SESSION HISTORY STORE
+# IN-MEMORY SESSION HISTORY & FAST EXACT REPORT CACHE
 # ==============================================================================
 
 _HISTORY_LOCK = threading.Lock()
 _RECENT_CHECKS: Deque[Dict[str, Any]] = deque(maxlen=25)
+_RAM_REPORT_CACHE_LOCK = threading.Lock()
+_RAM_REPORT_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_RAM_BULK_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_RAM_CACHE_TTL_SEC = 7 * 86400.0
+
+
+def record_check_in_history_dict(rep_dict: Dict[str, Any]) -> None:
+    """Store a compact summary of a completed check dict in the server session history."""
+    if not rep_dict or rep_dict.get("status") != "COMPLETED":
+        return
+    entry = {
+        "query_input": rep_dict.get("query_input") or rep_dict.get("target_url") or "",
+        "target_url": rep_dict.get("target_url") or "",
+        "domain_name": rep_dict.get("domain_name") or "",
+        "lp_da_display": float(rep_dict.get("lp_da_display") or 0.0),
+        "target_pa_display": float(rep_dict.get("target_pa_display") or 0.0),
+        "scored_pages_count": int(rep_dict.get("scored_pages_count") or 1),
+        "total_links_found": int(rep_dict.get("total_links_found") or 0),
+        "authority_tier": rep_dict.get("authority_tier") or "Standard",
+        "checked_at": rep_dict.get("checked_at") or "",
+        "execution_time_ms": float(rep_dict.get("execution_time_ms") or 0.0),
+    }
+    with _HISTORY_LOCK:
+        existing = list(_RECENT_CHECKS)
+        _RECENT_CHECKS.clear()
+        _RECENT_CHECKS.append(entry)
+        for item in existing:
+            if item["target_url"] != entry["target_url"]:
+                _RECENT_CHECKS.append(item)
 
 
 def record_check_in_history(report: OnDemandAuthorityReport) -> None:
     """Store a compact summary of a completed check in the server session history."""
     if report.status != "COMPLETED":
         return
-    entry = {
+    record_check_in_history_dict({
+        "status": report.status,
         "query_input": report.query_input,
         "target_url": report.target_url,
         "domain_name": report.domain_name,
@@ -73,15 +106,91 @@ def record_check_in_history(report: OnDemandAuthorityReport) -> None:
         "authority_tier": report.authority_tier,
         "checked_at": report.checked_at,
         "execution_time_ms": report.execution_time_ms,
-    }
-    with _HISTORY_LOCK:
-        # Remove older entry for same target_url if present
-        existing = list(_RECENT_CHECKS)
-        _RECENT_CHECKS.clear()
-        _RECENT_CHECKS.append(entry)
-        for item in existing:
-            if item["target_url"] != entry["target_url"]:
-                _RECENT_CHECKS.append(item)
+    })
+
+
+def evaluate_single_url_cached(
+    raw_url: str,
+    db_path: str = "./data/linkpilot.db",
+    max_internal_pages: int = 5,
+    enable_live_crawl: bool = True,
+    enable_archive_lookup: bool = True,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    """
+    Evaluate a single URL with exact-options RAM + MongoDB smart cache lookup.
+    Guarantees 100% identical scores, pages, links, and 27-signal spam audit.
+    """
+    import time as _time
+
+    profile_key = build_options_profile_key(
+        max_internal_pages=max_internal_pages,
+        enable_live_crawl=enable_live_crawl,
+        enable_archive_lookup=enable_archive_lookup,
+    )
+    canon_key = ""
+    try:
+        t_url, _tk, _ru, s_bound = normalize_user_target(raw_url)
+        canon_key = canonicalize_unique_url_key(t_url, s_bound)
+    except Exception:
+        canon_key = ""
+
+    ram_key = f"{canon_key}|{profile_key}|{os.path.abspath(db_path)}"
+    now_mono = _time.monotonic()
+
+    if canon_key and not force_refresh:
+        with _RAM_REPORT_CACHE_LOCK:
+            hit = _RAM_REPORT_CACHE.get(ram_key)
+            if hit is not None and (now_mono - hit[0]) < _RAM_CACHE_TTL_SEC:
+                cached_dict = dict(hit[1])
+                cached_dict["query_input"] = raw_url
+                record_check_in_history_dict(cached_dict)
+                return cached_dict
+
+        mongo_rep = get_cached_report_from_mongodb(canon_key, profile_key=profile_key)
+        if mongo_rep is not None:
+            with _RAM_REPORT_CACHE_LOCK:
+                if len(_RAM_REPORT_CACHE) >= 256:
+                    _RAM_REPORT_CACHE.clear()
+                _RAM_REPORT_CACHE[ram_key] = (now_mono, mongo_rep)
+            out_dict = dict(mongo_rep)
+            out_dict["query_input"] = raw_url
+            record_check_in_history_dict(out_dict)
+            return out_dict
+
+    analyzer = OnDemandAuthorityAnalyzer(
+        db_path=db_path,
+        max_internal_pages=max_internal_pages,
+        enable_live_crawl=enable_live_crawl,
+        enable_archive_lookup=enable_archive_lookup,
+    )
+    report = analyzer.analyze(raw_url)
+    record_check_in_history(report)
+    rep_dict = report.to_dict()
+
+    if report.status == "COMPLETED" and canon_key:
+        with _RAM_REPORT_CACHE_LOCK:
+            if len(_RAM_REPORT_CACHE) >= 256:
+                _RAM_REPORT_CACHE.clear()
+            _RAM_REPORT_CACHE[ram_key] = (now_mono, rep_dict)
+            _RAM_BULK_CACHE[f"{canon_key}|{profile_key}"] = (
+                now_mono,
+                {
+                    "target_url": report.target_url or canon_key,
+                    "root_url": report.root_url,
+                    "domain_name": report.domain_name,
+                    "status": "COMPLETED",
+                    "error_message": None,
+                    "lp_da_display": round(float(report.lp_da_display or 0.0), 1),
+                    "target_pa_display": round(float(report.target_pa_display or 0.0), 1),
+                    "moz_spam_score_pct": round(float(report.moz_spam_score_pct or 1.0), 1),
+                    "moz_spam_risk_level": report.moz_spam_risk_level or "Low",
+                    "authority_tier": report.authority_tier or "Standard",
+                    "checked_at": report.checked_at,
+                    "execution_time_ms": round(float(report.execution_time_ms or 0.0), 1),
+                },
+            )
+    return rep_dict
 
 
 def get_recent_history() -> List[Dict[str, Any]]:
@@ -130,13 +239,19 @@ def extract_clean_bulk_tokens(raw_items: List[str]) -> List[str]:
 def evaluate_bulk_urls(
     raw_urls: List[str],
     db_path: str = "./data/linkpilot.db",
+    max_internal_pages: int = 5,
     enable_live_crawl: bool = True,
-    enable_archive_lookup: bool = False,
+    enable_archive_lookup: bool = True,
+    force_refresh: bool = False,
 ) -> Dict[str, Any]:
     """
-    Deduplicate and evaluate a batch of URLs for DA, PA, and Spam Score ONLY,
-    and persist unique URLs to MongoDB (skipping duplicates).
+    Deduplicate and evaluate a batch of URLs for DA, PA, and Spam Score ONLY
+    using the exact same full Wayback CDX & 5 Internal Pages method (with instant
+    RAM + MongoDB v5.2 cache hits for previously analyzed URLs), and persist unique
+    URLs to MongoDB (skipping duplicates).
     """
+    import time as _time
+
     candidate_tokens = extract_clean_bulk_tokens(raw_urls)
     total_submitted = len(candidate_tokens)
     if total_submitted == 0:
@@ -180,15 +295,45 @@ def evaluate_bulk_urls(
         }
 
     capped_targets = unique_targets[:MAX_BULK_URLS]
+    profile_key = build_options_profile_key(
+        max_internal_pages=max_internal_pages,
+        enable_live_crawl=enable_live_crawl,
+        enable_archive_lookup=enable_archive_lookup,
+    )
 
-    def _eval_single(item: Tuple[str, str, str, str]) -> Dict[str, Any]:
+    now_mono = _time.monotonic()
+    cached_by_canon: Dict[str, Dict[str, Any]] = {}
+    missing_canon_urls: List[str] = []
+
+    if not force_refresh:
+        with _RAM_REPORT_CACHE_LOCK:
+            for _ru, canon_k, _root, _sb in capped_targets:
+                b_hit = _RAM_BULK_CACHE.get(f"{canon_k}|{profile_key}")
+                if b_hit is not None and (now_mono - b_hit[0]) < _RAM_CACHE_TTL_SEC:
+                    cached_by_canon[canon_k] = dict(b_hit[1])
+                else:
+                    missing_canon_urls.append(canon_k)
+
+        if missing_canon_urls:
+            mongo_hits = get_cached_bulk_urls_from_mongodb(missing_canon_urls, profile_key=profile_key)
+            if mongo_hits:
+                with _RAM_REPORT_CACHE_LOCK:
+                    for ck, cval in mongo_hits.items():
+                        cached_by_canon[ck] = cval
+                        if len(_RAM_BULK_CACHE) < 2048:
+                            _RAM_BULK_CACHE[f"{ck}|{profile_key}"] = (now_mono, cval)
+
+    uncached_targets = [t for t in capped_targets if t[1] not in cached_by_canon]
+    freshly_evaluated: Dict[str, Dict[str, Any]] = {}
+
+    def _eval_single(item: Tuple[str, str, str, str]) -> Tuple[str, Dict[str, Any]]:
         raw_u, norm_target_url, norm_root_url, site_boundary = item
         try:
             analyzer = OnDemandAuthorityAnalyzer(
                 db_path=db_path,
-                max_internal_pages=1,
-                http_timeout=2.8,
-                archive_timeout=1.8,
+                max_internal_pages=max_internal_pages,
+                http_timeout=3.5,
+                archive_timeout=2.4,
                 enable_live_crawl=enable_live_crawl,
                 enable_archive_lookup=enable_archive_lookup,
                 persist_to_mongodb=False,
@@ -196,7 +341,7 @@ def evaluate_bulk_urls(
             )
             rep = analyzer.analyze(norm_target_url)
             record_check_in_history(rep)
-            return {
+            res_obj = {
                 "input_url": raw_u,
                 "target_url": rep.target_url or norm_target_url,
                 "root_url": rep.root_url or norm_root_url,
@@ -211,9 +356,10 @@ def evaluate_bulk_urls(
                 "checked_at": rep.checked_at,
                 "execution_time_ms": round(float(rep.execution_time_ms or 0.0), 1),
             }
+            return norm_target_url, res_obj
         except Exception as exc:
             logger.debug(f"Bulk URL worker error on {norm_target_url}: {exc}")
-            return {
+            return norm_target_url, {
                 "input_url": raw_u,
                 "target_url": norm_target_url,
                 "root_url": norm_root_url,
@@ -229,18 +375,31 @@ def evaluate_bulk_urls(
                 "execution_time_ms": 0.0,
             }
 
-    max_workers = min(3, max(1, len(capped_targets)))
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        evaluated_list = list(pool.map(_eval_single, capped_targets))
+    if uncached_targets:
+        max_workers = min(6, max(1, len(uncached_targets)))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for c_key, eval_res in pool.map(_eval_single, uncached_targets):
+                freshly_evaluated[c_key] = eval_res
+                if eval_res.get("status") == "COMPLETED":
+                    with _RAM_REPORT_CACHE_LOCK:
+                        if len(_RAM_BULK_CACHE) >= 2048:
+                            _RAM_BULK_CACHE.clear()
+                        _RAM_BULK_CACHE[f"{c_key}|{profile_key}"] = (now_mono, eval_res)
+
+        # Persist newly evaluated unique URLs to MongoDB asynchronously
+        save_bulk_urls_to_mongodb_async(list(freshly_evaluated.values()), profile_key=profile_key)
+        gc.collect()
 
     results: List[Dict[str, Any]] = []
-    for idx, res in enumerate(evaluated_list):
-        res["rank"] = idx + 1
-        results.append(res)
-
-    # Persist all unique evaluated URLs to MongoDB asynchronously (upsert=True guarantees zero duplicates)
-    save_bulk_urls_to_mongodb_async(results)
-    gc.collect()
+    for idx, (raw_u, canon_k, _r_url, _s_bound) in enumerate(capped_targets):
+        if canon_k in cached_by_canon:
+            entry = dict(cached_by_canon[canon_k])
+            entry["input_url"] = raw_u
+            record_check_in_history_dict(entry)
+        else:
+            entry = dict(freshly_evaluated[canon_k])
+        entry["rank"] = idx + 1
+        results.append(entry)
 
     return {
         "status": "COMPLETED",
@@ -4621,8 +4780,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const errBanner = document.getElementById('errorBanner');
       const liveCrawl = document.getElementById('optLiveCrawl').checked;
       const archive = document.getElementById('optArchive').checked;
+      const maxPages = parseInt(document.getElementById('optMaxPages').value || '5', 10);
 
-      // Deduplicate upfront on client so large CSVs stream cleanly in small 5-URL batches
+      // Deduplicate upfront on client so large CSVs stream cleanly in fast parallel batches
       const uniqueUrls = [];
       const seenKeys = new Set();
       let duplicatesSkipped = 0;
@@ -4648,7 +4808,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       errBanner.style.display = 'none';
       document.getElementById('resultsSection').style.display = 'none';
 
-      const CHUNK_SIZE = 5;
+      const CHUNK_SIZE = 6;
+      const CONCURRENT_BATCHES = 2;
+      const chunks = [];
+      for (let i = 0; i < uniqueUrls.length; i += CHUNK_SIZE) {
+        chunks.push(uniqueUrls.slice(i, i + CHUNK_SIZE));
+      }
+
       const aggregatedResults = [];
       renderBulkReport({
         unique_evaluated: 0,
@@ -4658,58 +4824,56 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       loading.classList.add('active');
 
+      async function evaluateChunkWithRetry(chunk) {
+        let lastChunkErr = null;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const resp = await fetch('/api/bulk-check', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                urls: chunk,
+                max_internal_pages: maxPages,
+                enable_live_crawl: liveCrawl,
+                enable_archive_lookup: archive
+              })
+            });
+            const parsed = await safeParseJsonResponse(resp);
+            if (!resp.ok || parsed.status === 'FAILED') {
+              throw new Error(parsed.error_message || `HTTP Error ${resp.status}`);
+            }
+            return parsed;
+          } catch (batchErr) {
+            lastChunkErr = batchErr;
+            if (attempt === 1) {
+              await new Promise(res => setTimeout(res, 1000));
+            }
+          }
+        }
+        throw lastChunkErr || new Error('Batch evaluation failed.');
+      }
+
       try {
-        for (let offset = 0; offset < uniqueUrls.length; offset += CHUNK_SIZE) {
-          const chunk = uniqueUrls.slice(offset, offset + CHUNK_SIZE);
-          const doneCount = Math.min(uniqueUrls.length, offset);
+        for (let waveStart = 0; waveStart < chunks.length; waveStart += CONCURRENT_BATCHES) {
+          const waveChunks = chunks.slice(waveStart, waveStart + CONCURRENT_BATCHES);
           safeSetText(
             'loadingStepTitle',
-            `Analyzing Bulk URLs (${doneCount} / ${uniqueUrls.length} completed)...`
+            `Analyzing Bulk URLs (${aggregatedResults.length} / ${uniqueUrls.length} completed)...`
           );
           safeSetText(
             'loadingStepSub',
-            `Processing batch ${Math.floor(offset / CHUNK_SIZE) + 1} of ${Math.ceil(uniqueUrls.length / CHUNK_SIZE)} — computing DA, PA & Spam Score and syncing unique URLs to MongoDB...`
+            `Evaluating ${Math.min(uniqueUrls.length - aggregatedResults.length, CHUNK_SIZE * waveChunks.length)} URLs in parallel (Wayback CDX + ${maxPages}-Page Graph + MongoDB Sync)...`
           );
 
-          let chunkData = null;
-          let lastChunkErr = null;
-
-          // Up to 2 attempts per 5-URL batch so a transient Render 502 hiccup never aborts the CSV run
-          for (let attempt = 1; attempt <= 2; attempt++) {
-            try {
-              const resp = await fetch('/api/bulk-check', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  urls: chunk,
-                  enable_live_crawl: liveCrawl,
-                  enable_archive_lookup: attempt === 1 ? archive : false
-                })
-              });
-              const parsed = await safeParseJsonResponse(resp);
-              if (!resp.ok || parsed.status === 'FAILED') {
-                throw new Error(parsed.error_message || `HTTP Error ${resp.status}`);
-              }
-              chunkData = parsed;
-              break;
-            } catch (batchErr) {
-              lastChunkErr = batchErr;
-              if (attempt === 1) {
-                await new Promise(res => setTimeout(res, 1200));
-              }
+          const waveOutputs = await Promise.all(waveChunks.map(c => evaluateChunkWithRetry(c)));
+          for (const chunkData of waveOutputs) {
+            const batchItems = chunkData.results || [];
+            for (const item of batchItems) {
+              item.rank = aggregatedResults.length + 1;
+              aggregatedResults.push(item);
             }
+            duplicatesSkipped += Number(chunkData.duplicates_skipped || 0);
           }
-
-          if (!chunkData) {
-            throw lastChunkErr || new Error('Batch evaluation failed.');
-          }
-
-          const batchItems = chunkData.results || [];
-          for (const item of batchItems) {
-            item.rank = aggregatedResults.length + 1;
-            aggregatedResults.push(item);
-          }
-          duplicatesSkipped += Number(chunkData.duplicates_skipped || 0);
 
           renderBulkReport({
             unique_evaluated: aggregatedResults.length,
@@ -5309,17 +5473,18 @@ def handle_web_request(
             max_pages = int((query.get("max_pages") or ["5"])[0])
             live_crawl = (query.get("live_crawl") or ["true"])[0].lower() not in ("false", "0", "no")
             archive = (query.get("archive") or ["true"])[0].lower() not in ("false", "0", "no")
+            force_refresh = (query.get("refresh") or ["false"])[0].lower() in ("true", "1", "yes")
 
-            analyzer = OnDemandAuthorityAnalyzer(
+            rep_dict = evaluate_single_url_cached(
+                raw_url=raw_url,
                 db_path=db_path,
                 max_internal_pages=max_pages,
                 enable_live_crawl=live_crawl,
                 enable_archive_lookup=archive,
+                force_refresh=force_refresh,
             )
-            report = analyzer.analyze(raw_url)
-            record_check_in_history(report)
-            code = int(HTTPStatus.OK) if report.status == "COMPLETED" else int(HTTPStatus.BAD_REQUEST)
-            return code, "application/json; charset=utf-8", report.to_dict()
+            code = int(HTTPStatus.OK) if rep_dict.get("status") == "COMPLETED" else int(HTTPStatus.BAD_REQUEST)
+            return code, "application/json; charset=utf-8", rep_dict
 
         return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", {
             "status": "FAILED",
@@ -5346,17 +5511,18 @@ def handle_web_request(
             max_pages = int(body.get("max_internal_pages", 5))
             live_crawl = bool(body.get("enable_live_crawl", True))
             archive = bool(body.get("enable_archive_lookup", True))
+            force_refresh = bool(body.get("force_refresh", False))
 
-            analyzer = OnDemandAuthorityAnalyzer(
+            rep_dict = evaluate_single_url_cached(
+                raw_url=raw_url,
                 db_path=db_path,
                 max_internal_pages=max_pages,
                 enable_live_crawl=live_crawl,
                 enable_archive_lookup=archive,
+                force_refresh=force_refresh,
             )
-            report = analyzer.analyze(raw_url)
-            record_check_in_history(report)
-            code = int(HTTPStatus.OK) if report.status == "COMPLETED" else int(HTTPStatus.BAD_REQUEST)
-            return code, "application/json; charset=utf-8", report.to_dict()
+            code = int(HTTPStatus.OK) if rep_dict.get("status") == "COMPLETED" else int(HTTPStatus.BAD_REQUEST)
+            return code, "application/json; charset=utf-8", rep_dict
 
         if path == "/api/bulk-check":
             try:
@@ -5381,14 +5547,18 @@ def handle_web_request(
                     "error_message": "Please provide a list of URLs or domains to check.",
                 }
 
+            max_pages = int(body.get("max_internal_pages", 5))
             live_crawl = bool(body.get("enable_live_crawl", True))
-            archive = bool(body.get("enable_archive_lookup", False))
+            archive = bool(body.get("enable_archive_lookup", True))
+            force_refresh = bool(body.get("force_refresh", False))
 
             bulk_payload = evaluate_bulk_urls(
                 raw_urls=raw_urls_list,
                 db_path=db_path,
+                max_internal_pages=max_pages,
                 enable_live_crawl=live_crawl,
                 enable_archive_lookup=archive,
+                force_refresh=force_refresh,
             )
             code = int(HTTPStatus.OK) if bulk_payload.get("status") == "COMPLETED" else int(HTTPStatus.BAD_REQUEST)
             return code, "application/json; charset=utf-8", bulk_payload

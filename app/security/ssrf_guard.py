@@ -5,10 +5,16 @@ to prevent Server-Side Request Forgery and DNS rebinding attacks.
 """
 import socket
 import ipaddress
+import threading
+import time
 from urllib.parse import urlparse
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 import httpx
 from app.monitoring.logger import logger
+
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_SAFETY_CACHE: Dict[Tuple[str, int], Tuple[float, List[str]]] = {}
+_DNS_CACHE_TTL_SEC = 180.0
 
 # Disallowed subnets (Private, Loopback, Link-Local, Cloud Metadata)
 BLOCKED_NETWORKS = [
@@ -70,8 +76,15 @@ def validate_url_safety(url: str, require_https: bool = False) -> List[str]:
     if not hostname:
         raise SSRFSecurityViolation(f"Missing hostname in URL: {url}")
 
-    # Resolve hostname
+    # Resolve hostname (with bounded 180s thread-safe TTL cache for safe public hosts)
     port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    cache_key = (hostname.lower(), int(port))
+    now_mono = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        cached = _DNS_SAFETY_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < _DNS_CACHE_TTL_SEC:
+            return list(cached[1])
+
     try:
         addr_info = socket.getaddrinfo(hostname, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
     except socket.gaierror as e:
@@ -90,6 +103,11 @@ def validate_url_safety(url: str, require_https: bool = False) -> List[str]:
     if not safe_ips:
         raise SSRFSecurityViolation(f"No valid IP addresses resolved for {hostname}")
 
+    with _DNS_CACHE_LOCK:
+        if len(_DNS_SAFETY_CACHE) >= 2048:
+            _DNS_SAFETY_CACHE.clear()
+        _DNS_SAFETY_CACHE[cache_key] = (now_mono, safe_ips)
+
     return safe_ips
 
 
@@ -102,7 +120,7 @@ class SSRFSafeTransport(httpx.HTTPTransport):
         return super().handle_request(request)
 
 
-def create_safe_httpx_client(timeout: float = 30.0, **kwargs) -> httpx.Client:
+def create_safe_httpx_client(timeout: float = 30.0, limits: httpx.Limits | None = None, **kwargs) -> httpx.Client:
     """Create a synchronous HTTPX Client equipped with SSRF safe transport."""
-    transport = SSRFSafeTransport()
+    transport = SSRFSafeTransport(limits=limits) if limits is not None else SSRFSafeTransport()
     return httpx.Client(transport=transport, timeout=timeout, **kwargs)

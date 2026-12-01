@@ -19,6 +19,8 @@ __pycache__/
 .AppleDouble
 .LSOverride
 
-# Logs
+# Logs & generated binary caches
 data/logs/
+data/processed/*.bin
+data/processed/*.tmp
 *.log
