@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import gzip
 import json
 import os
 import re
@@ -256,6 +257,87 @@ def extract_clean_bulk_tokens(raw_items: List[str]) -> List[str]:
     return tokens
 
 
+def check_bulk_cache_only(
+    raw_urls: List[str],
+    max_internal_pages: int = 5,
+    enable_live_crawl: bool = True,
+    enable_archive_lookup: bool = True,
+) -> Dict[str, Any]:
+    """
+    Fast pre-check of up to 300 URLs against the 7-day RAM & MongoDB `unique_urls` cache.
+    Returns already-cached entries immediately (~0.1s) and lists uncached canonical URLs
+    that still need live crawling.
+    """
+    import time as _time
+
+    candidate_tokens = extract_clean_bulk_tokens(raw_urls)
+    unique_targets: List[Tuple[str, str]] = []
+    seen_target_urls: set[str] = set()
+    duplicates_skipped = 0
+
+    for raw_u in candidate_tokens:
+        try:
+            target_url, _tk, _ru, site_boundary = normalize_user_target(raw_u)
+            if not site_boundary or "." not in site_boundary:
+                continue
+            canon_key = canonicalize_unique_url_key(target_url, site_boundary)
+            if not canon_key:
+                continue
+            if canon_key in seen_target_urls:
+                duplicates_skipped += 1
+                continue
+            seen_target_urls.add(canon_key)
+            unique_targets.append((raw_u, canon_key))
+        except Exception:
+            continue
+
+    profile_key = build_options_profile_key(
+        max_internal_pages=max_internal_pages,
+        enable_live_crawl=enable_live_crawl,
+        enable_archive_lookup=enable_archive_lookup,
+    )
+    now_mono = _time.monotonic()
+    cached_by_canon: Dict[str, Dict[str, Any]] = {}
+    missing_canon_urls: List[str] = []
+
+    with _RAM_REPORT_CACHE_LOCK:
+        for _ru, canon_k in unique_targets:
+            b_hit = _RAM_BULK_CACHE.get(f"{canon_k}|{profile_key}")
+            if b_hit is not None and (now_mono - b_hit[0]) < _RAM_CACHE_TTL_SEC:
+                cached_by_canon[canon_k] = dict(b_hit[1])
+            else:
+                missing_canon_urls.append(canon_k)
+
+    # Query MongoDB in batches of 250 URLs to hit index cleanly
+    if missing_canon_urls:
+        for offset in range(0, len(missing_canon_urls), 250):
+            batch_slice = missing_canon_urls[offset : offset + 250]
+            mongo_hits = get_cached_bulk_urls_from_mongodb(batch_slice, profile_key=profile_key)
+            if mongo_hits:
+                with _RAM_REPORT_CACHE_LOCK:
+                    for ck, cval in mongo_hits.items():
+                        cached_by_canon[ck] = cval
+                        if len(_RAM_BULK_CACHE) < 500:
+                            _RAM_BULK_CACHE[f"{ck}|{profile_key}"] = (now_mono, cval)
+
+    cached_results: List[Dict[str, Any]] = []
+    uncached_urls: List[str] = []
+    for raw_u, canon_k in unique_targets:
+        if canon_k in cached_by_canon:
+            entry = dict(cached_by_canon[canon_k])
+            entry["input_url"] = raw_u
+            cached_results.append(entry)
+        else:
+            uncached_urls.append(canon_k)
+
+    return {
+        "status": "COMPLETED",
+        "cached_results": cached_results,
+        "uncached_urls": uncached_urls,
+        "duplicates_skipped": duplicates_skipped,
+    }
+
+
 def evaluate_bulk_urls(
     raw_urls: List[str],
     db_path: str = "./data/linkpilot.db",
@@ -396,7 +478,7 @@ def evaluate_bulk_urls(
             }
 
     if uncached_targets:
-        max_workers = min(3, max(1, len(uncached_targets)))
+        max_workers = min(4, max(1, len(uncached_targets)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             for c_key, eval_res in pool.map(_eval_single, uncached_targets):
                 freshly_evaluated[c_key] = eval_res
@@ -3811,6 +3893,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <option value="10">10 pages (Deep)</option>
             </select>
           </label>
+          <label class="hero-opt-badge" title="Bypass 7-day MongoDB cache and run a fresh real-time scan">
+            <input type="checkbox" id="optForceRefresh" style="accent-color: #0f172a;" />
+            <span>Fresh Live Check</span>
+          </label>
         </div>
       </form>
     </div>
@@ -3844,6 +3930,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <p id="bulkSubtitleText">Showing Domain Authority (DA), Page Authority (PA), and Spam Score for each unique URL.</p>
           </div>
           <div class="bulk-actions-group">
+            <button type="button" class="bulk-clear-btn" onclick="rerunLastBulkFresh()" title="Bypass cache and re-scan all URLs live">
+              <span>&#x21BB; Refresh Live</span>
+            </button>
             <button type="button" class="bulk-export-btn" onclick="exportBulkResultsCsv()">
               <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
@@ -3896,6 +3985,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     <!-- Results Container (Shown only after user enters a link and runs analysis) -->
     <div id="resultsSection" style="display: none;">
+      <div style="display: flex; justify-content: flex-end; align-items: center; gap: 0.65rem; margin-bottom: 0.75rem; flex-wrap: wrap;">
+        <span id="singleCheckedAtBadge" style="font-size: 0.78rem; font-weight: 600; color: #64748b;"></span>
+        <button type="button" id="singleRefreshLiveBtn" class="bulk-clear-btn" style="padding: 0.38rem 0.85rem; font-size: 0.78rem;" onclick="refreshCurrentSingleUrl()" title="Bypass 7-day cache and run a fresh real-time scan">
+          &#x21BB; Refresh Live Score
+        </button>
+      </div>
 
       <!-- Top 4 Bento KPI Cards (FULL PASTEL THEMES MATCHING USER SCREENSHOT) -->
       <div class="top-grid">
@@ -4791,7 +4886,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    async function executeBulkCheck(urlList) {
+    async function executeBulkCheck(urlList, forceRefreshOverride) {
       if (!Array.isArray(urlList) || urlList.length === 0) return;
 
       const btn = document.getElementById('checkBtn');
@@ -4801,8 +4896,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const liveCrawl = document.getElementById('optLiveCrawl').checked;
       const archive = document.getElementById('optArchive').checked;
       const maxPages = parseInt(document.getElementById('optMaxPages').value || '5', 10);
+      const forceRefresh = (typeof forceRefreshOverride === 'boolean')
+        ? forceRefreshOverride
+        : Boolean(document.getElementById('optForceRefresh') && document.getElementById('optForceRefresh').checked);
 
-      // Deduplicate upfront on client so large CSVs stream cleanly in fast parallel batches
+      // Deduplicate upfront on client so large CSVs stream cleanly
       const uniqueUrls = [];
       const seenKeys = new Set();
       let duplicatesSkipped = 0;
@@ -4823,19 +4921,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         return;
       }
 
+      window._lastBulkSubmittedUrls = uniqueUrls.slice();
       btn.disabled = true;
       if (csvBtn) csvBtn.disabled = true;
       errBanner.style.display = 'none';
       document.getElementById('resultsSection').style.display = 'none';
 
-      const CHUNK_SIZE = 3;
-      const CONCURRENT_BATCHES = 1;
-      const chunks = [];
-      for (let i = 0; i < uniqueUrls.length; i += CHUNK_SIZE) {
-        chunks.push(uniqueUrls.slice(i, i + CHUNK_SIZE));
-      }
-
       const aggregatedResults = [];
+      let urlsNeedingLiveCrawl = uniqueUrls;
+
       renderBulkReport({
         unique_evaluated: 0,
         duplicates_skipped: duplicatesSkipped,
@@ -4844,65 +4938,116 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       loading.classList.add('active');
 
-      async function evaluateChunkWithRetry(chunk) {
-        let lastChunkErr = null;
-        const retryDelays = [2000, 4000, 7000, 12000];
-        for (let attempt = 1; attempt <= 5; attempt++) {
-          try {
-            const resp = await fetch('/api/bulk-check', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                urls: chunk,
-                max_internal_pages: maxPages,
-                enable_live_crawl: liveCrawl,
-                enable_archive_lookup: archive
-              })
-            });
-            const parsed = await safeParseJsonResponse(resp);
-            if (!resp.ok || parsed.status === 'FAILED') {
-              throw new Error(parsed.error_message || `HTTP Error ${resp.status}`);
-            }
-            return parsed;
-          } catch (batchErr) {
-            lastChunkErr = batchErr;
-            if (attempt <= retryDelays.length) {
-              const waitSec = Math.round(retryDelays[attempt - 1] / 1000);
-              safeSetText('loadingStepSub', `Server recovering — resuming batch automatically in ${waitSec}s (attempt ${attempt + 1} of 5)...`);
-              await new Promise(res => setTimeout(res, retryDelays[attempt - 1]));
-            }
-          }
-        }
-        // If a multi-URL chunk still failed, isolate 1 URL at a time so one problematic URL never stops the CSV!
-        if (chunk.length > 1) {
-          const recoveredResults = [];
-          for (const singleU of chunk) {
-            try {
-              const singleData = await evaluateChunkWithRetry([singleU]);
-              if (singleData && Array.isArray(singleData.results)) {
-                recoveredResults.push(...singleData.results);
-              }
-            } catch (_singleErr) {
-              recoveredResults.push({
-                input_url: singleU,
-                target_url: canonicalizeClientUrlKey(singleU) || singleU,
-                domain_name: singleU.replace(/^https?:\/\//i, '').split('/')[0],
-                status: 'FAILED',
-                lp_da_display: 1.0,
-                target_pa_display: 1.0,
-                moz_spam_score_pct: 1.0,
-                moz_spam_risk_level: 'Low'
-              });
-            }
-          }
-          return { status: 'COMPLETED', results: recoveredResults, duplicates_skipped: 0 };
-        }
-        throw lastChunkErr || new Error('Batch evaluation failed.');
-      }
-
       try {
-        for (let waveStart = 0; waveStart < chunks.length; waveStart += CONCURRENT_BATCHES) {
-          const waveChunks = chunks.slice(waveStart, waveStart + CONCURRENT_BATCHES);
+        // Step 1: Fast 250-URL MongoDB + RAM pre-check (instant <0.2s hits when Fresh Live Check is OFF)
+        if (!forceRefresh && uniqueUrls.length > 4) {
+          safeSetText('loadingStepTitle', `Checking MongoDB 7-Day Cache for ${uniqueUrls.length} URLs...`);
+          safeSetText('loadingStepSub', 'Loading previously verified URLs instantly before live crawling remaining domains...');
+          const preRemaining = [];
+          for (let pIdx = 0; pIdx < uniqueUrls.length; pIdx += 250) {
+            const preSlice = uniqueUrls.slice(pIdx, pIdx + 250);
+            try {
+              const preResp = await fetch('/api/bulk-cache-check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  urls: preSlice,
+                  max_internal_pages: maxPages,
+                  enable_live_crawl: liveCrawl,
+                  enable_archive_lookup: archive
+                })
+              });
+              if (preResp.ok) {
+                const preData = await safeParseJsonResponse(preResp);
+                const cachedRows = preData.cached_results || [];
+                for (const item of cachedRows) {
+                  item.rank = aggregatedResults.length + 1;
+                  aggregatedResults.push(item);
+                }
+                if (Array.isArray(preData.uncached_urls)) {
+                  preRemaining.push(...preData.uncached_urls);
+                }
+                renderBulkReport({
+                  unique_evaluated: aggregatedResults.length,
+                  duplicates_skipped: duplicatesSkipped,
+                  results: aggregatedResults
+                });
+              } else {
+                preRemaining.push(...preSlice);
+              }
+            } catch (_preErr) {
+              preRemaining.push(...preSlice);
+            }
+          }
+          urlsNeedingLiveCrawl = preRemaining;
+        }
+
+        // Step 2: Live crawl only uncached URLs in safe 4-URL batches
+        const CHUNK_SIZE = 4;
+        const chunks = [];
+        for (let i = 0; i < urlsNeedingLiveCrawl.length; i += CHUNK_SIZE) {
+          chunks.push(urlsNeedingLiveCrawl.slice(i, i + CHUNK_SIZE));
+        }
+
+        async function evaluateChunkWithRetry(chunk) {
+          let lastChunkErr = null;
+          const retryDelays = [2000, 4000, 7000, 12000];
+          for (let attempt = 1; attempt <= 5; attempt++) {
+            try {
+              const resp = await fetch('/api/bulk-check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  urls: chunk,
+                  max_internal_pages: maxPages,
+                  enable_live_crawl: liveCrawl,
+                  enable_archive_lookup: archive,
+                  force_refresh: forceRefresh
+                })
+              });
+              const parsed = await safeParseJsonResponse(resp);
+              if (!resp.ok || parsed.status === 'FAILED') {
+                throw new Error(parsed.error_message || `HTTP Error ${resp.status}`);
+              }
+              return parsed;
+            } catch (batchErr) {
+              lastChunkErr = batchErr;
+              if (attempt <= retryDelays.length) {
+                const waitSec = Math.round(retryDelays[attempt - 1] / 1000);
+                safeSetText('loadingStepSub', `Server recovering — resuming batch automatically in ${waitSec}s (attempt ${attempt + 1} of 5)...`);
+                await new Promise(res => setTimeout(res, retryDelays[attempt - 1]));
+              }
+            }
+          }
+          // If a multi-URL chunk still failed, isolate 1 URL at a time so one problematic URL never stops the CSV!
+          if (chunk.length > 1) {
+            const recoveredResults = [];
+            for (const singleU of chunk) {
+              try {
+                const singleData = await evaluateChunkWithRetry([singleU]);
+                if (singleData && Array.isArray(singleData.results)) {
+                  recoveredResults.push(...singleData.results);
+                }
+              } catch (_singleErr) {
+                recoveredResults.push({
+                  input_url: singleU,
+                  target_url: canonicalizeClientUrlKey(singleU) || singleU,
+                  domain_name: singleU.replace(/^https?:\/\//i, '').split('/')[0],
+                  status: 'FAILED',
+                  lp_da_display: 1.0,
+                  target_pa_display: 1.0,
+                  moz_spam_score_pct: 1.0,
+                  moz_spam_risk_level: 'Low'
+                });
+              }
+            }
+            return { status: 'COMPLETED', results: recoveredResults, duplicates_skipped: 0 };
+          }
+          throw lastChunkErr || new Error('Batch evaluation failed.');
+        }
+
+        for (let waveStart = 0; waveStart < chunks.length; waveStart++) {
+          const chunk = chunks[waveStart];
           safeSetText(
             'loadingStepTitle',
             `Analyzing Bulk URLs (${aggregatedResults.length} / ${uniqueUrls.length} completed)...`
@@ -4912,15 +5057,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             `Evaluating batch ${waveStart + 1} of ${chunks.length} (Wayback CDX + ${maxPages}-Page Graph + MongoDB Sync)...`
           );
 
-          const waveOutputs = await Promise.all(waveChunks.map(c => evaluateChunkWithRetry(c)));
-          for (const chunkData of waveOutputs) {
-            const batchItems = chunkData.results || [];
-            for (const item of batchItems) {
-              item.rank = aggregatedResults.length + 1;
-              aggregatedResults.push(item);
-            }
-            duplicatesSkipped += Number(chunkData.duplicates_skipped || 0);
+          const chunkData = await evaluateChunkWithRetry(chunk);
+          const batchItems = chunkData.results || [];
+          for (const item of batchItems) {
+            item.rank = aggregatedResults.length + 1;
+            aggregatedResults.push(item);
           }
+          duplicatesSkipped += Number(chunkData.duplicates_skipped || 0);
 
           renderBulkReport({
             unique_evaluated: aggregatedResults.length,
@@ -4939,6 +5082,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         loading.classList.remove('active');
         safeSetText('loadingStepTitle', 'Analyzing URL & Building Web Graph...');
         safeSetText('loadingStepSub', 'Extracting internal/external links, querying Wayback CDX & solving PageRank...');
+      }
+    }
+
+    function rerunLastBulkFresh() {
+      if (Array.isArray(window._lastBulkSubmittedUrls) && window._lastBulkSubmittedUrls.length > 0) {
+        executeBulkCheck(window._lastBulkSubmittedUrls, true);
       }
     }
 
@@ -5038,20 +5187,26 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       URL.revokeObjectURL(url);
     }
 
-    async function executeCheck(url) {
+    async function executeCheck(url, forceRefreshOverride) {
       if (!url || !url.trim()) {
         document.getElementById('urlInput').focus();
         return;
       }
 
+      window._lastSingleQueryUrl = url.trim();
       const btn = document.getElementById('checkBtn');
+      const refreshBtn = document.getElementById('singleRefreshLiveBtn');
       const loading = document.getElementById('loadingBanner');
       const errBanner = document.getElementById('errorBanner');
       const liveCrawl = document.getElementById('optLiveCrawl').checked;
       const archive = document.getElementById('optArchive').checked;
       const maxPages = parseInt(document.getElementById('optMaxPages').value || "5", 10);
+      const forceRefresh = (typeof forceRefreshOverride === 'boolean')
+        ? forceRefreshOverride
+        : Boolean(document.getElementById('optForceRefresh') && document.getElementById('optForceRefresh').checked);
 
       btn.disabled = true;
+      if (refreshBtn) refreshBtn.disabled = true;
       errBanner.style.display = "none";
       loading.classList.add('active');
 
@@ -5063,7 +5218,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             url: url,
             max_internal_pages: maxPages,
             enable_live_crawl: liveCrawl,
-            enable_archive_lookup: archive
+            enable_archive_lookup: archive,
+            force_refresh: forceRefresh
           })
         });
 
@@ -5083,7 +5239,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         errBanner.style.display = "block";
       } finally {
         btn.disabled = false;
+        if (refreshBtn) refreshBtn.disabled = false;
         loading.classList.remove('active');
+      }
+    }
+
+    function refreshCurrentSingleUrl() {
+      const target = window._lastSingleQueryUrl || (document.getElementById('urlInput') ? document.getElementById('urlInput').value.trim() : '');
+      if (target) {
+        executeCheck(target, true);
       }
     }
 
@@ -5099,6 +5263,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (resSection) resSection.style.display = "block";
       const ovSection = document.getElementById('authorityOverviewSection');
       if (ovSection) ovSection.style.display = "none";
+      if (r.checked_at) {
+        const dtStr = String(r.checked_at).slice(0, 19).replace('T', ' ');
+        safeSetText('singleCheckedAtBadge', `Evaluated: ${dtStr} UTC`);
+      } else {
+        safeSetText('singleCheckedAtBadge', '');
+      }
 
       // Card 1: Domain Authority (Warm Pastel Peach)
       safeSetText('daDomainLabel', r.domain_name || '');
@@ -5571,6 +5741,28 @@ def handle_web_request(
             code = int(HTTPStatus.OK) if rep_dict.get("status") == "COMPLETED" else int(HTTPStatus.BAD_REQUEST)
             return code, "application/json; charset=utf-8", rep_dict
 
+        if path == "/api/bulk-cache-check":
+            try:
+                body = json.loads(raw_body or "{}")
+            except json.JSONDecodeError:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Invalid JSON request body.",
+                }
+
+            raw_urls = body.get("urls")
+            raw_urls_list = [str(u) for u in raw_urls if u is not None] if isinstance(raw_urls, list) else []
+            max_pages = int(body.get("max_internal_pages", 5))
+            live_crawl = bool(body.get("enable_live_crawl", True))
+            archive = bool(body.get("enable_archive_lookup", True))
+            pre_payload = check_bulk_cache_only(
+                raw_urls=raw_urls_list,
+                max_internal_pages=max_pages,
+                enable_live_crawl=live_crawl,
+                enable_archive_lookup=archive,
+            )
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", pre_payload
+
         if path == "/api/bulk-check":
             try:
                 body = json.loads(raw_body or "{}")
@@ -5644,9 +5836,23 @@ class LinkPilotWebHandler(BaseHTTPRequestHandler):
         else:
             body_bytes = json.dumps(payload, default=str).encode("utf-8")
 
+        use_gzip = False
+        if len(body_bytes) >= 1024 and (
+            content_type.startswith("application/json")
+            or content_type.startswith("text/html")
+            or content_type.startswith("application/xml")
+        ):
+            accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
+            if "gzip" in accept_enc:
+                body_bytes = gzip.compress(body_bytes, compresslevel=5)
+                use_gzip = True
+
         try:
             self.send_response(status_code)
             self.send_header("Content-Type", content_type)
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body_bytes)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()

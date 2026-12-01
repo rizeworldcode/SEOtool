@@ -4,6 +4,7 @@ Fetches and caches the official IANA DNS RDAP registry mappings from https://dat
 """
 import os
 import json
+import threading
 import time
 from typing import Dict, List, Optional
 import httpx
@@ -27,21 +28,34 @@ class RDAPBootstrapResolver:
         self._loaded = False
 
     def load_bootstrap(self, force_refresh: bool = False) -> Dict[str, str]:
-        """Load bootstrap mappings from cache or live IANA endpoint."""
+        """Load bootstrap mappings from cache immediately, refreshing stale copies in background."""
         if self._loaded and not force_refresh:
             return self._tld_map
 
-        # Check local cache first
+        # Stale-while-revalidate: if local cache file exists, load it instantaneously (0ms)
+        # and refresh asynchronously in the background if older than CACHE_TTL_SECONDS.
         if not force_refresh and os.path.exists(CACHE_FILE_PATH):
             try:
                 mtime = os.path.getmtime(CACHE_FILE_PATH)
-                if time.time() - mtime < CACHE_TTL_SECONDS:
-                    with open(CACHE_FILE_PATH, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    self._tld_map = self._parse_services(data)
-                    self._loaded = True
-                    logger.debug(f"Loaded {len(self._tld_map)} TLD endpoints from local IANA RDAP cache.")
-                    return self._tld_map
+                with open(CACHE_FILE_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                self._tld_map = self._parse_services(data)
+                self._loaded = True
+                logger.debug(f"Loaded {len(self._tld_map)} TLD endpoints from local IANA RDAP cache.")
+                if (time.time() - mtime) >= CACHE_TTL_SECONDS:
+                    def _bg_refresh() -> None:
+                        try:
+                            resp = self.client.get(IANA_DNS_BOOTSTRAP_URL, timeout=6.0)
+                            resp.raise_for_status()
+                            fresh_data = resp.json()
+                            tmp_p = f"{CACHE_FILE_PATH}.tmp"
+                            with open(tmp_p, "w", encoding="utf-8") as tf:
+                                json.dump(fresh_data, tf)
+                            os.replace(tmp_p, CACHE_FILE_PATH)
+                        except Exception:
+                            pass
+                    threading.Thread(target=_bg_refresh, daemon=True).start()
+                return self._tld_map
             except Exception as e:
                 logger.warning(f"Failed to read local IANA cache ({e}), fetching fresh copy...")
 

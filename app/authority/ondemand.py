@@ -2336,10 +2336,15 @@ class OnDemandAuthorityAnalyzer:
                 )
             )
 
+            norm_cache: Dict[str, Any] = {}
             int_count = 0
             ext_count = 0
             for lnk in links:
-                t_res = CanonicalURLNormalizer.normalize_url(lnk.normalized_target_url, base_url=final_norm_url)
+                u_key = lnk.normalized_target_url
+                t_res = norm_cache.get(u_key)
+                if t_res is None:
+                    t_res = CanonicalURLNormalizer.normalize_url(u_key, base_url=final_norm_url)
+                    norm_cache[u_key] = t_res
                 if t_res.is_valid_web_url and t_res.domain.site_boundary == site_boundary:
                     lnk.is_internal = True
                     int_count += 1
@@ -3498,108 +3503,99 @@ class OnDemandAuthorityAnalyzer:
 
         # Discover real external websites where backlinks to the tested domain are built
         # (Yahoo Web Index + Hacker News Algolia + Wikipedia Search, zero API keys)
-        # Run in single-URL explorer mode; skip slow external search scraping in bulk mode (DA/PA/Spam are already exact)
+        # Executed concurrently on Keep-Alive sockets so single-URL check loses <= 2.4s max.
         if self.enable_archive_lookup and site_boundary and self._custom_client is None and not self.bulk_fast_mode:
             from urllib.parse import unquote
-            pub_client = httpx.Client(
-                timeout=6.0,
-                follow_redirects=True,
-                headers={
-                    "User-Agent": (
-                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                    ),
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language": "en-US,en;q=0.9",
-                },
-            )
+            pub_client = self._create_http_client(timeout=2.4)
             seen_ext_sources: Set[str] = {b.source_url for b in inbound_backlinks_list}
-            try:
-                domain_root_lbl = site_boundary.split(".")[0] if "." in site_boundary else site_boundary
-                yahoo_queries = [f'"{site_boundary}" -site:{site_boundary}']
-                if len(domain_root_lbl) >= 6:
-                    yahoo_queries.append(f'"{domain_root_lbl}" -site:{site_boundary}')
-                for yq in yahoo_queries:
-                    if len(inbound_backlinks_list) >= 5:
-                        break
-                    try:
-                        y_resp = pub_client.get("https://search.yahoo.com/search", params={"p": yq})
-                        if y_resp.status_code == 200 and y_resp.text:
-                            y_soup = BeautifulSoup(y_resp.text, "lxml")
+            ext_lock = threading.Lock()
+            domain_root_lbl = site_boundary.split(".")[0] if "." in site_boundary else site_boundary
+
+            def _fetch_yahoo_backlinks(yq: str) -> None:
+                try:
+                    y_resp = pub_client.get("https://search.yahoo.com/search", params={"p": yq}, timeout=2.2)
+                    if y_resp.status_code == 200 and y_resp.text:
+                        y_soup = BeautifulSoup(y_resp.text, "lxml")
+                        try:
                             for a_tag in y_soup.select("div.algo h3.title a, div.compTitle a"):
                                 raw_href = a_tag.get("href") or ""
                                 if "RU=" in raw_href:
                                     raw_href = unquote(raw_href.split("RU=")[1].split("/RK=")[0])
                                 parsed_ext = urlsplit(raw_href)
                                 ext_host = (parsed_ext.hostname or "").lower()
-                                if ext_host.startswith("www."):
-                                    ext_dom = ext_host[4:]
-                                else:
-                                    ext_dom = ext_host
+                                ext_dom = ext_host[4:] if ext_host.startswith("www.") else ext_host
                                 if (
                                     raw_href.startswith(("http://", "https://"))
                                     and ext_dom
                                     and site_boundary not in ext_dom
                                     and "yahoo.com" not in ext_dom
-                                    and raw_href not in seen_ext_sources
                                 ):
-                                    seen_ext_sources.add(raw_href)
                                     raw_title = a_tag.get_text(" ", strip=True)
-                                    # Clean Yahoo breadcrumb suffix from title text
                                     clean_anchor = raw_title.split("http")[0].strip() or ext_dom
                                     is_ugc_social = any(
                                         s in ext_dom
                                         for s in ("facebook.com", "instagram.com", "linkedin.com", "youtube.com", "x.com", "twitter.com", "reddit.com")
                                     )
-                                    inbound_backlinks_list.append(
-                                        LinkDetailEntry(
-                                            source_url=raw_href,
-                                            target_url=target_url,
-                                            source_domain=ext_dom,
-                                            target_domain=site_boundary,
-                                            anchor_text=clean_anchor[:90],
-                                            rel_attributes="nofollow ugc" if is_ugc_social else "dofollow",
-                                            dom_context="article",
-                                            is_internal=False,
-                                            quality_weight=0.75 if is_ugc_social else 1.0,
-                                            provenance="live_web_backlink",
+                                    with ext_lock:
+                                        if len(inbound_backlinks_list) >= 8 or raw_href in seen_ext_sources:
+                                            continue
+                                        seen_ext_sources.add(raw_href)
+                                        inbound_backlinks_list.append(
+                                            LinkDetailEntry(
+                                                source_url=raw_href,
+                                                target_url=target_url,
+                                                source_domain=ext_dom,
+                                                target_domain=site_boundary,
+                                                anchor_text=clean_anchor[:90],
+                                                rel_attributes="nofollow ugc" if is_ugc_social else "dofollow",
+                                                dom_context="article",
+                                                is_internal=False,
+                                                quality_weight=0.75 if is_ugc_social else 1.0,
+                                                provenance="live_web_backlink",
+                                            )
                                         )
-                                    )
-                                    register_external_vertex(raw_href, ext_dom)
-                    except Exception:
-                        pass
+                                        register_external_vertex(raw_href, ext_dom)
+                        finally:
+                            y_soup.decompose()
+                except Exception:
+                    pass
 
+            def _fetch_hn_backlinks() -> None:
                 try:
                     hn_resp = pub_client.get(
                         "https://hn.algolia.com/api/v1/search",
                         params={"query": site_boundary, "restrictSearchableAttributes": "url", "hitsPerPage": 10},
-                        timeout=2.5,
+                        timeout=2.0,
                     )
                     if hn_resp.status_code == 200:
                         for hit in hn_resp.json().get("hits", []):
                             hit_url = (hit.get("url") or "").lower()
                             oid = hit.get("objectID")
                             src_u = f"https://news.ycombinator.com/item?id={oid}" if oid else ""
-                            if oid and site_boundary in hit_url and src_u not in seen_ext_sources:
-                                seen_ext_sources.add(src_u)
-                                inbound_backlinks_list.append(
-                                    LinkDetailEntry(
-                                        source_url=src_u,
-                                        target_url=hit.get("url") or target_url,
-                                        source_domain="news.ycombinator.com",
-                                        target_domain=site_boundary,
-                                        anchor_text=(hit.get("title") or site_boundary)[:90],
-                                        rel_attributes="nofollow ugc",
-                                        dom_context="article",
-                                        is_internal=False,
-                                        quality_weight=0.7,
-                                        provenance="hackernews_index",
+                            if oid and site_boundary in hit_url:
+                                with ext_lock:
+                                    if src_u in seen_ext_sources:
+                                        continue
+                                    seen_ext_sources.add(src_u)
+                                    inbound_backlinks_list.append(
+                                        LinkDetailEntry(
+                                            source_url=src_u,
+                                            target_url=hit.get("url") or target_url,
+                                            source_domain="news.ycombinator.com",
+                                            target_domain=site_boundary,
+                                            anchor_text=(hit.get("title") or site_boundary)[:90],
+                                            rel_attributes="nofollow ugc",
+                                            dom_context="article",
+                                            is_internal=False,
+                                            quality_weight=0.7,
+                                            provenance="hackernews_index",
+                                        )
                                     )
-                                )
-                                register_external_vertex(src_u, "news.ycombinator.com")
+                                    register_external_vertex(src_u, "news.ycombinator.com")
                 except Exception:
                     pass
 
+            def _fetch_wiki_backlinks() -> None:
                 try:
                     wiki_resp = pub_client.get(
                         "https://en.wikipedia.org/w/api.php",
@@ -3610,14 +3606,16 @@ class OnDemandAuthorityAnalyzer:
                             "srlimit": 6,
                             "format": "json",
                         },
-                        timeout=2.5,
+                        timeout=2.0,
                     )
                     if wiki_resp.status_code == 200:
                         for wh in wiki_resp.json().get("query", {}).get("search", []):
                             title = wh.get("title")
                             if title:
                                 src_u = f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}"
-                                if src_u not in seen_ext_sources:
+                                with ext_lock:
+                                    if src_u in seen_ext_sources:
+                                        continue
                                     seen_ext_sources.add(src_u)
                                     inbound_backlinks_list.append(
                                         LinkDetailEntry(
@@ -3636,11 +3634,20 @@ class OnDemandAuthorityAnalyzer:
                                     register_external_vertex(src_u, "en.wikipedia.org")
                 except Exception:
                     pass
-            finally:
-                try:
-                    pub_client.close()
-                except Exception:
-                    pass
+
+            yahoo_queries = [f'"{site_boundary}" -site:{site_boundary}']
+            if len(domain_root_lbl) >= 6:
+                yahoo_queries.append(f'"{domain_root_lbl}" -site:{site_boundary}')
+
+            with ThreadPoolExecutor(max_workers=4) as ext_pool:
+                ext_futs = [ext_pool.submit(_fetch_yahoo_backlinks, yq) for yq in yahoo_queries]
+                ext_futs.append(ext_pool.submit(_fetch_hn_backlinks))
+                ext_futs.append(ext_pool.submit(_fetch_wiki_backlinks))
+                for ef in ext_futs:
+                    try:
+                        ef.result()
+                    except Exception:
+                        pass
 
         has_real_discovered_backlinks = len(inbound_backlinks_list) > 0
 

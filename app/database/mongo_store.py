@@ -26,6 +26,7 @@ from loguru import logger
 _MONGO_LOCK = threading.Lock()
 _MONGO_CLIENT: Any = None
 _MONGO_URI_CACHED: Optional[str] = None
+_MONGO_INDEXES_ENSURED: bool = False
 
 DEFAULT_DB_NAME = "linkpilot_seo"
 ENGINE_CACHE_VERSION = "LP-DA-v5.2"
@@ -85,11 +86,34 @@ def get_configured_mongo_uri() -> Optional[str]:
     return uri
 
 
+def _ensure_mongo_indexes_async(db: Any) -> None:
+    global _MONGO_INDEXES_ENSURED
+    if _MONGO_INDEXES_ENSURED or db is None:
+        return
+    _MONGO_INDEXES_ENSURED = True
+
+    def _create_indexes() -> None:
+        try:
+            db["unique_urls"].create_index("normalized_url", background=True)
+            db["domains"].create_index("domain_name", background=True)
+            db["pages"].create_index("normalized_url", background=True)
+            db["check_history"].create_index("target_url", background=True)
+            db["report_cache"].create_index("normalized_url", background=True)
+        except Exception as e:
+            logger.debug(f"MongoDB index creation skipped: {e}")
+
+    try:
+        threading.Thread(target=_create_indexes, daemon=True).start()
+    except Exception:
+        pass
+
+
 def _get_mongo_db() -> Optional[Any]:
     global _MONGO_CLIENT, _MONGO_URI_CACHED
     uri = get_configured_mongo_uri()
     if not uri:
         return None
+    db_obj = None
     with _MONGO_LOCK:
         if _MONGO_CLIENT is None or _MONGO_URI_CACHED != uri:
             try:
@@ -105,7 +129,9 @@ def _get_mongo_db() -> Optional[Any]:
                 logger.debug(f"MongoDB client initialization skipped: {e}")
                 return None
         db_name = os.environ.get("MONGODB_DB_NAME", DEFAULT_DB_NAME).strip() or DEFAULT_DB_NAME
-        return _MONGO_CLIENT[db_name]
+        db_obj = _MONGO_CLIENT[db_name]
+    _ensure_mongo_indexes_async(db_obj)
+    return db_obj
 
 
 def save_report_to_mongodb_sync(

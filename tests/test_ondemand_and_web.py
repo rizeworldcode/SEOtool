@@ -563,6 +563,43 @@ def test_web_ui_and_rest_api_endpoints():
     assert "moz_spam_risk_level" in first_item
     assert second_item["domain_name"] == "commoncrawl.org"
 
+    # 8. Dashboard Fresh Live Check UI + POST /api/bulk-cache-check + force_refresh
+    assert 'id="optForceRefresh"' in html
+    assert "Fresh Live Check" in html
+
+    cache_req = json.dumps({
+        "urls": [
+            "https://www.zoniraz.com",
+            "zoniraz.com",
+            "https://uncached-speed-check-xyz.example",
+        ],
+        "max_internal_pages": 5,
+        "enable_live_crawl": False,
+        "enable_archive_lookup": False,
+    })
+    code, _, cache_res = handle_web_request(
+        "POST", "/api/bulk-cache-check", raw_body=cache_req, db_path="./data/linkpilot.db"
+    )
+    assert code == 200
+    assert cache_res["status"] == "COMPLETED"
+    assert cache_res["duplicates_skipped"] == 1
+    assert len(cache_res["cached_results"]) >= 1
+    assert "https://uncached-speed-check-xyz.example/" in cache_res["uncached_urls"]
+
+    fresh_req = json.dumps({
+        "url": "https://www.zoniraz.com",
+        "max_internal_pages": 3,
+        "enable_live_crawl": False,
+        "enable_archive_lookup": False,
+        "force_refresh": True,
+    })
+    code, _, fresh_res = handle_web_request(
+        "POST", "/api/check", raw_body=fresh_req, db_path="./data/linkpilot.db"
+    )
+    assert code == 200
+    assert fresh_res["status"] == "COMPLETED"
+    assert fresh_res["domain_name"] == "zoniraz.com"
+
 
 def test_footer_inside_pages():
     """Verify that inside footer subpages render with matching theme and 200 OK."""
