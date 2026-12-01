@@ -345,16 +345,55 @@ def lookup_moz_top500(domain_name: str) -> Optional[Tuple[int, int, float]]:
         return _MOZ_TOP500_METRICS.get(dom) or _MOZ_TOP500_METRICS.get(dom_no_www)
 
 
-_MAJESTIC_TOP_RAM_LIMIT = 200_000
+_MAJESTIC_TOP_RAM_LIMIT = 100_000
 _MAJESTIC_MISS_CACHE: Dict[str, Optional[Tuple[int, int, int]]] = {}
+
+# Keep worker thread stack size compact (512KB instead of 8MB default on Linux) to prevent OOM on 512MB containers
+try:
+    threading.stack_size(512 * 1024)
+except Exception:
+    pass
+
+
+def _scan_file_for_needle(file_path: str, needle: bytes) -> Optional[str]:
+    """
+    Scan a CSV file using a tiny 64KB rolling buffer instead of mmap so Linux cgroups
+    never fault 77MB+ of CSV file pages into the container's 512MB RSS memory limit.
+    """
+    chunk_size = 65536
+    overlap = b""
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            buf = overlap + chunk
+            pos = buf.find(needle)
+            if pos != -1:
+                line_start = buf.rfind(b"\n", 0, pos)
+                if line_start == -1:
+                    line_start = 0
+                else:
+                    line_start += 1
+                line_end = buf.find(b"\n", pos)
+                if line_end == -1:
+                    extra = f.read(256)
+                    buf2 = buf[line_start:] + extra
+                    nl2 = buf2.find(b"\n")
+                    raw_line = buf2[:nl2] if nl2 != -1 else buf2
+                else:
+                    raw_line = buf[line_start:line_end]
+                return raw_line.decode("utf-8", errors="ignore").strip()
+            overlap = buf[-160:] if len(buf) > 160 else buf
+    return None
 
 
 def lookup_majestic_metrics(domain_name: str) -> Optional[Tuple[int, int, int]]:
     """
     Look up a domain's real measured (GlobalRank, RefSubNets, RefIPs) in the local
     Majestic Million dataset (./data/raw/majestic_million.csv, 1,000,000 domains).
-    Uses packed 64-bit integers for the top 200k domains in RAM (~35MB) + zero-RAM
-    mmap lookup with caching for ranks 200,001..1,000,000 to prevent OOM on 512MB hosts.
+    Uses packed 64-bit integers for the top 100k domains in RAM + 64KB buffered scan
+    for ranks 100,001..1,000,000 to prevent OOM on 512MB hosts.
     """
     global _MAJESTIC_LOADED
     dom = (domain_name or "").strip().lower()
@@ -392,44 +431,36 @@ def lookup_majestic_metrics(domain_name: str) -> Optional[Tuple[int, int, int]]:
         if dom in _MAJESTIC_MISS_CACHE:
             return _MAJESTIC_MISS_CACHE[dom]
 
-        found_val: Optional[Tuple[int, int, int]] = None
-        if os.path.exists(_MAJESTIC_CSV_PATH):
-            try:
-                import mmap
-                needle = f",{dom},".encode("utf-8")
-                with open(_MAJESTIC_CSV_PATH, "rb") as f:
-                    with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                        pos = mm.find(needle)
-                        if pos != -1:
-                            line_start = mm.rfind(b"\n", max(0, pos - 64), pos) + 1
-                            line_end = mm.find(b"\n", pos, min(mm.size(), pos + 256))
-                            if line_end == -1:
-                                line_end = mm.size()
-                            line_str = mm[line_start:line_end].decode("utf-8", errors="ignore").strip()
-                            parts = line_str.split(",")
-                            if len(parts) >= 6 and parts[0].isdigit() and parts[2].lower() == dom:
-                                found_val = (
-                                    int(parts[0]),
-                                    int(parts[4]) if parts[4].isdigit() else 0,
-                                    int(parts[5]) if parts[5].isdigit() else 0,
-                                )
-            except Exception:
-                pass
+    found_val: Optional[Tuple[int, int, int]] = None
+    if os.path.exists(_MAJESTIC_CSV_PATH):
+        try:
+            line_str = _scan_file_for_needle(_MAJESTIC_CSV_PATH, f",{dom},".encode("utf-8"))
+            if line_str:
+                parts = line_str.split(",")
+                if len(parts) >= 6 and parts[0].isdigit() and parts[2].lower() == dom:
+                    found_val = (
+                        int(parts[0]),
+                        int(parts[4]) if parts[4].isdigit() else 0,
+                        int(parts[5]) if parts[5].isdigit() else 0,
+                    )
+        except Exception:
+            pass
 
+    with _MAJESTIC_LOCK:
         if len(_MAJESTIC_MISS_CACHE) >= 4096:
             _MAJESTIC_MISS_CACHE.clear()
         _MAJESTIC_MISS_CACHE[dom] = found_val
-        return found_val
+    return found_val
 
 
-_TRANCO_TOP_RAM_LIMIT = 200_000
+_TRANCO_TOP_RAM_LIMIT = 100_000
 _TRANCO_MISS_CACHE: Dict[str, Optional[int]] = {}
 
 
 def lookup_tranco_rank(domain_name: str) -> Optional[int]:
     """
     Look up a domain's global rank (1 .. 1,000,000) in the local Tranco Top 1M dataset
-    (./data/raw/tranco_top1m.csv). Keeps top 200k in RAM + zero-RAM mmap fallback with caching.
+    (./data/raw/tranco_top1m.csv). Keeps top 100k in RAM + 64KB buffered scan fallback.
     """
     global _TRANCO_LOADED
     dom = (domain_name or "").strip().lower()
@@ -459,28 +490,24 @@ def lookup_tranco_rank(domain_name: str) -> Optional[int]:
         if dom in _TRANCO_MISS_CACHE:
             return _TRANCO_MISS_CACHE[dom]
 
-        found_rk: Optional[int] = None
-        if os.path.exists(_TRANCO_CSV_PATH):
-            try:
-                import mmap
-                needle = f",{dom}\n".encode("utf-8")
-                with open(_TRANCO_CSV_PATH, "rb") as f:
-                    with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                        pos = mm.find(needle)
-                        if pos == -1:
-                            pos = mm.find(f",{dom}\r\n".encode("utf-8"))
-                        if pos != -1:
-                            line_start = mm.rfind(b"\n", max(0, pos - 32), pos) + 1
-                            rk_bytes = mm[line_start:pos].strip()
-                            if rk_bytes.isdigit():
-                                found_rk = int(rk_bytes)
-            except Exception:
-                pass
+    found_rk: Optional[int] = None
+    if os.path.exists(_TRANCO_CSV_PATH):
+        try:
+            line_str = _scan_file_for_needle(_TRANCO_CSV_PATH, f",{dom}\n".encode("utf-8"))
+            if not line_str:
+                line_str = _scan_file_for_needle(_TRANCO_CSV_PATH, f",{dom}\r\n".encode("utf-8"))
+            if line_str:
+                parts = line_str.split(",", 1)
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].lower() == dom:
+                    found_rk = int(parts[0])
+        except Exception:
+            pass
 
+    with _TRANCO_LOCK:
         if len(_TRANCO_MISS_CACHE) >= 4096:
             _TRANCO_MISS_CACHE.clear()
         _TRANCO_MISS_CACHE[dom] = found_rk
-        return found_rk
+    return found_rk
 
 
 _PHISHING_CSV_PATH = "./data/raw/phishing_army_domains.txt"
@@ -1146,20 +1173,52 @@ def _load_disk_signal_cache() -> None:
         logger.debug(f"Could not load on-demand signal cache: {e}")
 
 
+_CACHE_WRITER_LOCK = threading.Lock()
+_CACHE_WRITER_ACTIVE = False
+_CACHE_WRITER_DIRTY = False
+
+
 def _save_disk_signal_cache() -> None:
-    def _writer(snapshot: Dict[str, Any]) -> None:
-        try:
-            os.makedirs(os.path.dirname(_CACHE_FILE_PATH), exist_ok=True)
-            with open(_CACHE_FILE_PATH, "w", encoding="utf-8") as f:
-                json.dump(snapshot, f)
-        except Exception as e:
-            logger.debug(f"Could not save on-demand signal cache: {e}")
+    """Coalesce concurrent cache saves into at most ONE background writer thread."""
+    global _CACHE_WRITER_ACTIVE, _CACHE_WRITER_DIRTY
+    with _CACHE_WRITER_LOCK:
+        if _CACHE_WRITER_ACTIVE:
+            _CACHE_WRITER_DIRTY = True
+            return
+        _CACHE_WRITER_ACTIVE = True
+        _CACHE_WRITER_DIRTY = False
+
+    def _writer_loop() -> None:
+        global _CACHE_WRITER_ACTIVE, _CACHE_WRITER_DIRTY
+        while True:
+            try:
+                with _CACHE_LOCK:
+                    # Cap disk cache size to 1,500 most recent domains so JSON stays small
+                    if len(_DOMAIN_SIGNAL_CACHE) > 1500:
+                        excess = len(_DOMAIN_SIGNAL_CACHE) - 1200
+                        for old_k in list(_DOMAIN_SIGNAL_CACHE.keys())[:excess]:
+                            _DOMAIN_SIGNAL_CACHE.pop(old_k, None)
+                    snapshot = dict(_DOMAIN_SIGNAL_CACHE)
+                os.makedirs(os.path.dirname(_CACHE_FILE_PATH), exist_ok=True)
+                tmp_path = f"{_CACHE_FILE_PATH}.tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(snapshot, f)
+                os.replace(tmp_path, _CACHE_FILE_PATH)
+            except Exception as e:
+                logger.debug(f"Could not save on-demand signal cache: {e}")
+
+            with _CACHE_WRITER_LOCK:
+                if not _CACHE_WRITER_DIRTY:
+                    _CACHE_WRITER_ACTIVE = False
+                    break
+                _CACHE_WRITER_DIRTY = False
 
     try:
-        snap = dict(_DOMAIN_SIGNAL_CACHE)
-        t = threading.Thread(target=_writer, args=(snap,), daemon=True)
+        t = threading.Thread(target=_writer_loop, daemon=True)
         t.start()
     except Exception as e:
+        with _CACHE_WRITER_LOCK:
+            _CACHE_WRITER_ACTIVE = False
         logger.debug(f"Could not spawn signal cache writer: {e}")
 
 
@@ -1784,6 +1843,8 @@ class OnDemandAuthorityAnalyzer:
         http_client: Optional[httpx.Client] = None,
         moz_api_token: Optional[str] = None,
         openpagerank_api_key: Optional[str] = None,
+        persist_to_mongodb: bool = True,
+        bulk_fast_mode: bool = False,
     ):
         self.db_path = db_path
         self.max_internal_pages = max(1, min(20, max_internal_pages))
@@ -1792,6 +1853,8 @@ class OnDemandAuthorityAnalyzer:
         self.enable_live_crawl = enable_live_crawl
         self.enable_archive_lookup = enable_archive_lookup
         self._custom_client = http_client
+        self.persist_to_mongodb = persist_to_mongodb
+        self.bulk_fast_mode = bulk_fast_mode
 
     def _create_http_client(self, timeout: Optional[float] = None) -> httpx.Client:
         if self._custom_client is not None:
@@ -1886,7 +1949,7 @@ class OnDemandAuthorityAnalyzer:
                     "type=\"module\"", "type='module'", "/assets/index", "/static/js/", "/_next/static/",
                 )
             )
-            if is_seed_page and (has_spa_markers or len(links) < 6):
+            if is_seed_page and (has_spa_markers or (not self.bulk_fast_mode and len(links) < 6)):
                 candidate_script_urls: List[str] = []
                 _skip_script_tokens = (
                     "googletagmanager", "google-analytics", "googlesyndication", "doubleclick",
@@ -1904,12 +1967,13 @@ class OnDemandAuthorityAnalyzer:
                         if full_sc_url not in candidate_script_urls:
                             candidate_script_urls.append(full_sc_url)
 
-                for sc_url in candidate_script_urls[:2]:
+                max_bundles = 1 if self.bulk_fast_mode else 2
+                bundle_slice_cap = 220_000 if self.bulk_fast_mode else 350_000
+                for sc_url in candidate_script_urls[:max_bundles]:
                     try:
-                        sc_resp = client.get(sc_url, timeout=2.0)
+                        sc_resp = client.get(sc_url, timeout=1.8)
                         if sc_resp.status_code == 200 and sc_resp.text:
-                            # Cap inspected bundle slice to 350KB for instant linear regex scan & low RAM
-                            js_bundle_texts.append(sc_resp.text[:350_000])
+                            js_bundle_texts.append(sc_resp.text[:bundle_slice_cap])
                     except Exception:
                         pass
 
@@ -2534,7 +2598,7 @@ class OnDemandAuthorityAnalyzer:
                 except Exception:
                     pass
 
-            if self._custom_client is None:
+            if self._custom_client is None and not self.bulk_fast_mode:
                 with ThreadPoolExecutor(max_workers=4) as arch_pool:
                     futs = [
                         arch_pool.submit(_fetch_cdx_blocks),
@@ -2547,6 +2611,11 @@ class OnDemandAuthorityAnalyzer:
                             f.result()
                         except Exception:
                             pass
+            elif self.bulk_fast_mode:
+                # Lightweight single-query Wayback CDX check in bulk mode (zero nested threads)
+                _fetch_cdx_blocks()
+                if telemetry["cdx_num_pages"] == 0:
+                    _fetch_cdx_history()
             else:
                 _fetch_cdx_blocks()
                 _fetch_cdx_history()
@@ -2867,10 +2936,10 @@ class OnDemandAuthorityAnalyzer:
         parsed_target = urlsplit(target_url)
         hostname = (parsed_target.hostname or site_boundary).lower()
 
-        # Gather multi-source public telemetry (Zero API Keys) concurrently & merge into Monotonic Cache
+        # Gather multi-source public telemetry (Zero API Keys) & merge into Monotonic Cache
         try:
             local_data = self._load_local_db_signals(site_boundary)
-            if self._custom_client is None and (self.enable_live_crawl or self.enable_archive_lookup):
+            if self._custom_client is None and not self.bulk_fast_mode and (self.enable_live_crawl or self.enable_archive_lookup):
                 with ThreadPoolExecutor(max_workers=3) as telemetry_pool:
                     fut_live = telemetry_pool.submit(self._run_mini_crawler, target_url, root_url, site_boundary)
                     fut_arch = telemetry_pool.submit(self._query_archive_telemetry, target_url, root_url, site_boundary)
@@ -2881,7 +2950,11 @@ class OnDemandAuthorityAnalyzer:
             else:
                 raw_live_data = self._run_mini_crawler(target_url, root_url, site_boundary)
                 raw_archive_data = self._query_archive_telemetry(target_url, root_url, site_boundary)
-                raw_rdap_data = self._query_rdap_telemetry(site_boundary)
+                raw_rdap_data = (
+                    {"created_year": None, "expiration_year": None, "has_server_lock": False, "nameservers_count": 0, "registrar_name": None, "source_active": False}
+                    if self.bulk_fast_mode
+                    else self._query_rdap_telemetry(site_boundary)
+                )
 
             if self.enable_live_crawl or self.enable_archive_lookup:
                 archive_data, rdap_data, live_data = merge_and_get_cached_signals(
@@ -3801,7 +3874,7 @@ class OnDemandAuthorityAnalyzer:
             external_links_sample=[asdict(e) for e in external_links_list[:50]],
             dom_context_distribution=dom_ctx_counts,
         )
-        if self._custom_client is None:
+        if self._custom_client is None and self.persist_to_mongodb:
             try:
                 from app.database.mongo_store import save_report_to_mongodb_async
                 save_report_to_mongodb_async(report.to_dict())

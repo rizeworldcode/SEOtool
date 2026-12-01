@@ -18,6 +18,7 @@ Strictly read-only with respect to ./data/linkpilot.db (mode=ro).
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import re
@@ -182,33 +183,53 @@ def evaluate_bulk_urls(
 
     def _eval_single(item: Tuple[str, str, str, str]) -> Dict[str, Any]:
         raw_u, norm_target_url, norm_root_url, site_boundary = item
-        analyzer = OnDemandAuthorityAnalyzer(
-            db_path=db_path,
-            max_internal_pages=1,
-            http_timeout=3.0,
-            archive_timeout=2.0,
-            enable_live_crawl=enable_live_crawl,
-            enable_archive_lookup=enable_archive_lookup,
-        )
-        rep = analyzer.analyze(norm_target_url)
-        record_check_in_history(rep)
-        return {
-            "input_url": raw_u,
-            "target_url": rep.target_url or norm_target_url,
-            "root_url": rep.root_url or norm_root_url,
-            "domain_name": rep.domain_name or site_boundary,
-            "status": rep.status,
-            "error_message": rep.error_message,
-            "lp_da_display": round(float(rep.lp_da_display or 0.0), 1),
-            "target_pa_display": round(float(rep.target_pa_display or 0.0), 1),
-            "moz_spam_score_pct": round(float(rep.moz_spam_score_pct or 1.0), 1),
-            "moz_spam_risk_level": rep.moz_spam_risk_level or "Low",
-            "authority_tier": rep.authority_tier or "Standard",
-            "checked_at": rep.checked_at,
-            "execution_time_ms": round(float(rep.execution_time_ms or 0.0), 1),
-        }
+        try:
+            analyzer = OnDemandAuthorityAnalyzer(
+                db_path=db_path,
+                max_internal_pages=1,
+                http_timeout=2.8,
+                archive_timeout=1.8,
+                enable_live_crawl=enable_live_crawl,
+                enable_archive_lookup=enable_archive_lookup,
+                persist_to_mongodb=False,
+                bulk_fast_mode=True,
+            )
+            rep = analyzer.analyze(norm_target_url)
+            record_check_in_history(rep)
+            return {
+                "input_url": raw_u,
+                "target_url": rep.target_url or norm_target_url,
+                "root_url": rep.root_url or norm_root_url,
+                "domain_name": rep.domain_name or site_boundary,
+                "status": rep.status,
+                "error_message": rep.error_message,
+                "lp_da_display": round(float(rep.lp_da_display or 0.0), 1),
+                "target_pa_display": round(float(rep.target_pa_display or 0.0), 1),
+                "moz_spam_score_pct": round(float(rep.moz_spam_score_pct or 1.0), 1),
+                "moz_spam_risk_level": rep.moz_spam_risk_level or "Low",
+                "authority_tier": rep.authority_tier or "Standard",
+                "checked_at": rep.checked_at,
+                "execution_time_ms": round(float(rep.execution_time_ms or 0.0), 1),
+            }
+        except Exception as exc:
+            logger.debug(f"Bulk URL worker error on {norm_target_url}: {exc}")
+            return {
+                "input_url": raw_u,
+                "target_url": norm_target_url,
+                "root_url": norm_root_url,
+                "domain_name": site_boundary,
+                "status": "FAILED",
+                "error_message": str(exc),
+                "lp_da_display": 1.0,
+                "target_pa_display": 1.0,
+                "moz_spam_score_pct": 1.0,
+                "moz_spam_risk_level": "Low",
+                "authority_tier": "Developing",
+                "checked_at": "",
+                "execution_time_ms": 0.0,
+            }
 
-    max_workers = min(10, max(1, len(capped_targets)))
+    max_workers = min(3, max(1, len(capped_targets)))
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         evaluated_list = list(pool.map(_eval_single, capped_targets))
 
@@ -219,6 +240,7 @@ def evaluate_bulk_urls(
 
     # Persist all unique evaluated URLs to MongoDB asynchronously (upsert=True guarantees zero duplicates)
     save_bulk_urls_to_mongodb_async(results)
+    gc.collect()
 
     return {
         "status": "COMPLETED",
@@ -4550,6 +4572,46 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       event.target.value = '';
     }
 
+    async function safeParseJsonResponse(resp) {
+      const rawText = await resp.text();
+      if (!rawText || !rawText.trim()) {
+        if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
+          throw new Error(`Server gateway busy or restarting (HTTP ${resp.status}). Retrying or please try again in a few seconds.`);
+        }
+        throw new Error(`Empty response received from server (HTTP ${resp.status}).`);
+      }
+      try {
+        return JSON.parse(rawText);
+      } catch (_parseErr) {
+        if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
+          throw new Error(`Server temporarily busy (HTTP ${resp.status}). Please retry in a moment.`);
+        }
+        throw new Error(`Unexpected server response (HTTP ${resp.status}).`);
+      }
+    }
+
+    function canonicalizeClientUrlKey(rawToken) {
+      let s = String(rawToken || '').trim();
+      if (!s) return '';
+      if (!/^https?:\/\//i.test(s)) {
+        s = 'https://' + s;
+      }
+      try {
+        const u = new URL(s);
+        let host = (u.hostname || '').toLowerCase().replace(/\.+$/, '');
+        if (host.startsWith('www.') && host.length > 4) {
+          host = host.slice(4);
+        }
+        let path = u.pathname || '/';
+        if (path.length > 1 && path.endsWith('/')) {
+          path = path.replace(/\/+$/, '');
+        }
+        return `https://${host}${path}${u.search || ''}`;
+      } catch (_e) {
+        return s.toLowerCase();
+      }
+    }
+
     async function executeBulkCheck(urlList) {
       if (!Array.isArray(urlList) || urlList.length === 0) return;
 
@@ -4560,32 +4622,102 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const liveCrawl = document.getElementById('optLiveCrawl').checked;
       const archive = document.getElementById('optArchive').checked;
 
+      // Deduplicate upfront on client so large CSVs stream cleanly in small 5-URL batches
+      const uniqueUrls = [];
+      const seenKeys = new Set();
+      let duplicatesSkipped = 0;
+      for (const rawItem of urlList) {
+        const key = canonicalizeClientUrlKey(rawItem);
+        if (!key) continue;
+        if (seenKeys.has(key)) {
+          duplicatesSkipped += 1;
+          continue;
+        }
+        seenKeys.add(key);
+        uniqueUrls.push(rawItem);
+      }
+
+      if (uniqueUrls.length === 0) {
+        errBanner.textContent = 'Bulk Evaluation Error: No valid URLs found to analyze.';
+        errBanner.style.display = 'block';
+        return;
+      }
+
       btn.disabled = true;
       if (csvBtn) csvBtn.disabled = true;
       errBanner.style.display = 'none';
       document.getElementById('resultsSection').style.display = 'none';
 
-      safeSetText('loadingStepTitle', `Analyzing ${urlList.length} Bulk URLs (DA, PA & Spam Score)...`);
-      safeSetText('loadingStepSub', 'Deduplicating URLs, computing Domain/Page Authority & 27-Signal Spam Score, and saving unique URLs to MongoDB...');
+      const CHUNK_SIZE = 5;
+      const aggregatedResults = [];
+      renderBulkReport({
+        unique_evaluated: 0,
+        duplicates_skipped: duplicatesSkipped,
+        results: []
+      });
+
       loading.classList.add('active');
 
       try {
-        const resp = await fetch('/api/bulk-check', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            urls: urlList,
-            enable_live_crawl: liveCrawl,
-            enable_archive_lookup: archive
-          })
-        });
+        for (let offset = 0; offset < uniqueUrls.length; offset += CHUNK_SIZE) {
+          const chunk = uniqueUrls.slice(offset, offset + CHUNK_SIZE);
+          const doneCount = Math.min(uniqueUrls.length, offset);
+          safeSetText(
+            'loadingStepTitle',
+            `Analyzing Bulk URLs (${doneCount} / ${uniqueUrls.length} completed)...`
+          );
+          safeSetText(
+            'loadingStepSub',
+            `Processing batch ${Math.floor(offset / CHUNK_SIZE) + 1} of ${Math.ceil(uniqueUrls.length / CHUNK_SIZE)} — computing DA, PA & Spam Score and syncing unique URLs to MongoDB...`
+          );
 
-        const data = await resp.json();
-        if (!resp.ok || data.status === 'FAILED') {
-          throw new Error(data.error_message || `HTTP Error ${resp.status}`);
+          let chunkData = null;
+          let lastChunkErr = null;
+
+          // Up to 2 attempts per 5-URL batch so a transient Render 502 hiccup never aborts the CSV run
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+              const resp = await fetch('/api/bulk-check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  urls: chunk,
+                  enable_live_crawl: liveCrawl,
+                  enable_archive_lookup: attempt === 1 ? archive : false
+                })
+              });
+              const parsed = await safeParseJsonResponse(resp);
+              if (!resp.ok || parsed.status === 'FAILED') {
+                throw new Error(parsed.error_message || `HTTP Error ${resp.status}`);
+              }
+              chunkData = parsed;
+              break;
+            } catch (batchErr) {
+              lastChunkErr = batchErr;
+              if (attempt === 1) {
+                await new Promise(res => setTimeout(res, 1200));
+              }
+            }
+          }
+
+          if (!chunkData) {
+            throw lastChunkErr || new Error('Batch evaluation failed.');
+          }
+
+          const batchItems = chunkData.results || [];
+          for (const item of batchItems) {
+            item.rank = aggregatedResults.length + 1;
+            aggregatedResults.push(item);
+          }
+          duplicatesSkipped += Number(chunkData.duplicates_skipped || 0);
+
+          renderBulkReport({
+            unique_evaluated: aggregatedResults.length,
+            duplicates_skipped: duplicatesSkipped,
+            results: aggregatedResults
+          });
         }
 
-        renderBulkReport(data);
         loadHistory();
       } catch (err) {
         errBanner.textContent = `Bulk Evaluation Error: ${err.message}`;
@@ -4724,7 +4856,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           })
         });
 
-        const data = await resp.json();
+        const data = await safeParseJsonResponse(resp);
         if (!resp.ok || data.status === "FAILED") {
           throw new Error(data.error_message || `HTTP Error ${resp.status}`);
         }
