@@ -1272,9 +1272,9 @@ def _save_disk_signal_cache() -> None:
         while True:
             try:
                 with _CACHE_LOCK:
-                    # Cap disk cache size to 1,500 most recent domains so JSON stays small
-                    if len(_DOMAIN_SIGNAL_CACHE) > 1500:
-                        excess = len(_DOMAIN_SIGNAL_CACHE) - 1200
+                    # Strictly cap disk/RAM signal cache to 60 most recent domains so 1,400+ URL CSVs never leak RAM
+                    if len(_DOMAIN_SIGNAL_CACHE) > 60:
+                        excess = len(_DOMAIN_SIGNAL_CACHE) - 45
                         for old_k in list(_DOMAIN_SIGNAL_CACHE.keys())[:excess]:
                             _DOMAIN_SIGNAL_CACHE.pop(old_k, None)
                     snapshot = dict(_DOMAIN_SIGNAL_CACHE)
@@ -2385,13 +2385,28 @@ class OnDemandAuthorityAnalyzer:
             return summary, links, final_norm_url
 
         except SSRFSecurityViolation as ssrf_err:
-            # Real private/loopback IP SSRF on initial user seed target must fail fast.
-            # Blocked redirects or internal subpage SSRF traps should return None so
-            # valid public domains (e.g. from Tranco/Majestic/Wayback) still score properly.
+            # Real private/loopback IP SSRF on explicit IP/localhost user targets must fail fast.
+            # If a real public domain name (e.g. hubpages.com) has a sinkholed/blocked DNS record
+            # or blocked redirect, block the HTTP fetch (return None) without zeroing its DA/PA!
+            req_host = (urlsplit(url).hostname or "").lower()
+            is_explicit_local_or_ip = False
+            if req_host in ("localhost", "localhost.localdomain") or req_host.endswith((".local", ".internal")):
+                is_explicit_local_or_ip = True
+            else:
+                try:
+                    import ipaddress as _ipaddr
+                    _ipaddr.ip_address(req_host.strip("[]"))
+                    is_explicit_local_or_ip = True
+                except ValueError:
+                    is_explicit_local_or_ip = False
+
             if (
                 not initial_url_safe
                 and is_seed_page
-                and ("resolves to blocked IP" in str(ssrf_err) or "Forbidden or missing scheme" in str(ssrf_err))
+                and (
+                    "Forbidden or missing scheme" in str(ssrf_err)
+                    or (is_explicit_local_or_ip and "resolves to blocked IP" in str(ssrf_err))
+                )
             ):
                 raise
             logger.debug(f"Live fetch SSRF/DNS skipped for {url}: {ssrf_err}")
@@ -3064,7 +3079,7 @@ class OnDemandAuthorityAnalyzer:
                 raw_archive_data = self._query_archive_telemetry(target_url, root_url, site_boundary)
                 raw_rdap_data = self._query_rdap_telemetry(site_boundary)
 
-            if self.enable_live_crawl or self.enable_archive_lookup:
+            if (self.enable_live_crawl or self.enable_archive_lookup) and not self.bulk_fast_mode:
                 archive_data, rdap_data, live_data = merge_and_get_cached_signals(
                     site_boundary=site_boundary,
                     target_url=target_url,

@@ -18,6 +18,7 @@ Strictly read-only with respect to ./data/linkpilot.db (mode=ro).
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import json
 import os
@@ -63,6 +64,23 @@ _RAM_REPORT_CACHE_LOCK = threading.Lock()
 _RAM_REPORT_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _RAM_BULK_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _RAM_CACHE_TTL_SEC = 7 * 86400.0
+_LIBC_HANDLE: Any = None
+
+
+def _release_os_memory() -> None:
+    """
+    Run Python GC and trigger Linux glibc `malloc_trim(0)` so freed lxml/BeautifulSoup
+    C-heap arenas are immediately returned to the OS on 512MB Render containers.
+    """
+    global _LIBC_HANDLE
+    gc.collect()
+    try:
+        if _LIBC_HANDLE is None:
+            _LIBC_HANDLE = ctypes.CDLL("libc.so.6")
+        if hasattr(_LIBC_HANDLE, "malloc_trim"):
+            _LIBC_HANDLE.malloc_trim(0)
+    except Exception:
+        pass
 
 
 def record_check_in_history_dict(rep_dict: Dict[str, Any]) -> None:
@@ -170,9 +188,11 @@ def evaluate_single_url_cached(
 
     if report.status == "COMPLETED" and canon_key:
         with _RAM_REPORT_CACHE_LOCK:
-            if len(_RAM_REPORT_CACHE) >= 256:
+            if len(_RAM_REPORT_CACHE) >= 40:
                 _RAM_REPORT_CACHE.clear()
             _RAM_REPORT_CACHE[ram_key] = (now_mono, rep_dict)
+            if len(_RAM_BULK_CACHE) >= 500:
+                _RAM_BULK_CACHE.clear()
             _RAM_BULK_CACHE[f"{canon_key}|{profile_key}"] = (
                 now_mono,
                 {
@@ -382,13 +402,13 @@ def evaluate_bulk_urls(
                 freshly_evaluated[c_key] = eval_res
                 if eval_res.get("status") == "COMPLETED":
                     with _RAM_REPORT_CACHE_LOCK:
-                        if len(_RAM_BULK_CACHE) >= 2048:
+                        if len(_RAM_BULK_CACHE) >= 500:
                             _RAM_BULK_CACHE.clear()
                         _RAM_BULK_CACHE[f"{c_key}|{profile_key}"] = (now_mono, eval_res)
 
         # Persist newly evaluated unique URLs to MongoDB asynchronously
         save_bulk_urls_to_mongodb_async(list(freshly_evaluated.values()), profile_key=profile_key)
-        gc.collect()
+        _release_os_memory()
 
     results: List[Dict[str, Any]] = []
     for idx, (raw_u, canon_k, _r_url, _s_bound) in enumerate(capped_targets):
@@ -4826,8 +4846,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       async function evaluateChunkWithRetry(chunk) {
         let lastChunkErr = null;
-        const retryDelays = [1500, 4000];
-        for (let attempt = 1; attempt <= 3; attempt++) {
+        const retryDelays = [2000, 4000, 7000, 12000];
+        for (let attempt = 1; attempt <= 5; attempt++) {
           try {
             const resp = await fetch('/api/bulk-check', {
               method: 'POST',
@@ -4847,10 +4867,35 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           } catch (batchErr) {
             lastChunkErr = batchErr;
             if (attempt <= retryDelays.length) {
-              safeSetText('loadingStepSub', `Server busy — retrying batch automatically (attempt ${attempt + 1} of 3)...`);
+              const waitSec = Math.round(retryDelays[attempt - 1] / 1000);
+              safeSetText('loadingStepSub', `Server recovering — resuming batch automatically in ${waitSec}s (attempt ${attempt + 1} of 5)...`);
               await new Promise(res => setTimeout(res, retryDelays[attempt - 1]));
             }
           }
+        }
+        // If a multi-URL chunk still failed, isolate 1 URL at a time so one problematic URL never stops the CSV!
+        if (chunk.length > 1) {
+          const recoveredResults = [];
+          for (const singleU of chunk) {
+            try {
+              const singleData = await evaluateChunkWithRetry([singleU]);
+              if (singleData && Array.isArray(singleData.results)) {
+                recoveredResults.push(...singleData.results);
+              }
+            } catch (_singleErr) {
+              recoveredResults.push({
+                input_url: singleU,
+                target_url: canonicalizeClientUrlKey(singleU) || singleU,
+                domain_name: singleU.replace(/^https?:\/\//i, '').split('/')[0],
+                status: 'FAILED',
+                lp_da_display: 1.0,
+                target_pa_display: 1.0,
+                moz_spam_score_pct: 1.0,
+                moz_spam_risk_level: 'Low'
+              });
+            }
+          }
+          return { status: 'COMPLETED', results: recoveredResults, duplicates_skipped: 0 };
         }
         throw lastChunkErr || new Error('Batch evaluation failed.');
       }
