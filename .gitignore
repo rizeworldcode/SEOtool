@@ -23,4 +23,5 @@ __pycache__/
 data/logs/
 data/processed/*.bin
 data/processed/*.tmp
+data/agent_browser_profile/
 *.log

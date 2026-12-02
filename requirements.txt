@@ -10,3 +10,4 @@ rich>=15.0.0
 loguru>=0.8.0
 cryptography>=50.0.2
 python-dotenv>=1.2.4
+pymongo>=4.6.0

@@ -20,12 +20,14 @@ discover_app = typer.Typer(name="discover", help="Discover available crawl relea
 download_app = typer.Typer(name="download", help="Download and extract datasets")
 jobs_app = typer.Typer(name="jobs", help="Monitor and inspect background crawl jobs")
 db_app = typer.Typer(name="db", help="Manage and inspect database schemas and migrations.")
+agent_app = typer.Typer(name="agent", help="Run and monitor the Local Chrome Backlink Submission Agent.")
 
 app.add_typer(sources_app)
 app.add_typer(discover_app)
 app.add_typer(download_app)
 app.add_typer(jobs_app)
 app.add_typer(db_app)
+app.add_typer(agent_app)
 
 console = Console()
 
@@ -932,6 +934,48 @@ def launch_web_dashboard(
     console.print(f"[bold green]Starting LinkPilot AI Interactive Web UI at:[/bold green] [bold cyan]http://{host}:{port}[/bold cyan]")
     console.print("[dim]Press Ctrl+C to stop the server.[/dim]")
     run_web_server(host=host, port=port)
+
+
+@agent_app.command("run")
+def agent_run(
+    campaign: str = typer.Option(..., "--campaign", "-c", help="Campaign ID generated on the Web Dashboard"),
+    server: str = typer.Option("https://rizemetricstool.com", "--server", "-s", help="Dashboard server base URL (e.g. https://rizemetricstool.com or http://127.0.0.1:8501)"),
+    headless: bool = typer.Option(False, "--headless", help="Run Chromium in headless mode (default opens visible Chrome)"),
+    skip_gated: bool = typer.Option(False, "--skip-gated", help="Auto-defer CAPTCHA/OTP gated URLs to NEEDS_USER_ACTION without pausing"),
+    confirm_before_submit: bool = typer.Option(False, "--confirm-before-submit", help="Pause for user confirmation before clicking final Submit"),
+):
+    """
+    Launch the Local Desktop Visible-Chrome Agent to execute queued backlink submissions one by one.
+    """
+    from app.agent.runner import run_local_browser_agent
+    run_local_browser_agent(
+        campaign_id=campaign,
+        server_url=server,
+        headless=headless,
+        skip_gated=skip_gated,
+        confirm_before_submit=confirm_before_submit,
+    )
+
+
+@agent_app.command("status")
+def agent_status(
+    campaign: str = typer.Option(..., "--campaign", "-c", help="Campaign ID to inspect"),
+    server: str = typer.Option("https://rizemetricstool.com", "--server", "-s", help="Dashboard server base URL"),
+):
+    """
+    Inspect live campaign progress and task statuses from the Web Dashboard server.
+    """
+    from app.agent.runner import AgentApiClient
+    api = AgentApiClient(server)
+    camp = api.get_campaign(campaign)
+    s = camp.get("summary") or {}
+    console.print(f"[bold cyan]Campaign {campaign}[/bold cyan] — Project: [bold]{camp.get('project_url')}[/bold] ({camp.get('status')})")
+    console.print(
+        f"Total: {s.get('total', 0)} | Pending: {s.get('pending', 0)} | Running: {s.get('running', 0)} | "
+        f"[green]Submitted/Verified: {s.get('completed_total', 0)}[/green] | "
+        f"[yellow]Needs Action: {s.get('needs_user_action', 0)}[/yellow] | "
+        f"Skipped: {s.get('skipped', 0)} | Failed: {s.get('failed', 0)}"
+    )
 
 
 if __name__ == "__main__":

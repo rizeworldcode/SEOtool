@@ -36,6 +36,13 @@ from urllib.parse import parse_qs, urlsplit
 
 from loguru import logger
 
+from app.agent.campaign_store import (
+    claim_next_agent_task,
+    create_agent_campaign,
+    get_agent_campaign,
+    update_agent_task,
+)
+from app.agent.project_kit import build_project_kit
 from app.authority.ondemand import (
     OnDemandAuthorityAnalyzer,
     OnDemandAuthorityReport,
@@ -1706,6 +1713,94 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       color: #0e7490;
       border: 1px solid #a5f3fc;
     }
+
+    .bulk-launch-agent-btn {
+      background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+      color: #bef264;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 0.46rem 0.95rem;
+      font-size: 0.8rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.38rem;
+      transition: all 0.16s ease;
+    }
+
+    .bulk-launch-agent-btn:hover {
+      background: #020617;
+      transform: translateY(-1px);
+    }
+
+    .agent-campaign-panel {
+      background: linear-gradient(180deg, #f8fafc 0%, #ffffff 100%);
+      border: 1.5px solid #cbd5e1;
+      border-radius: 18px;
+      padding: 1.25rem 1.35rem;
+      margin-bottom: 1.3rem;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.05);
+    }
+
+    .agent-form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 0.75rem;
+      margin-top: 0.85rem;
+    }
+
+    .agent-field label {
+      display: block;
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: #475569;
+      margin-bottom: 0.28rem;
+    }
+
+    .agent-field input,
+    .agent-field textarea {
+      width: 100%;
+      padding: 0.52rem 0.7rem;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      font-size: 0.83rem;
+      font-family: inherit;
+      color: #0f172a;
+      background: #ffffff;
+    }
+
+    .agent-cmd-box {
+      background: #0f172a;
+      color: #e2e8f0;
+      border-radius: 12px;
+      padding: 0.75rem 1rem;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.8rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+      margin: 0.85rem 0;
+    }
+
+    .agent-status-badge {
+      display: inline-block;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+    }
+
+    .agent-st-pending { background: #f1f5f9; color: #475569; }
+    .agent-st-running { background: #dbeafe; color: #1d4ed8; }
+    .agent-st-needs_user_action { background: #fef3c7; color: #b45309; }
+    .agent-st-submitted { background: #dcfce7; color: #15803d; }
+    .agent-st-live_verified { background: #bbf7d0; color: #14532d; }
+    .agent-st-skipped, .agent-st-failed { background: #fee2e2; color: #b91c1c; }
 
     /* =====================================================================
        8:20 PM GRAND RIBBON-CUTTING LAUNCH COUNTDOWN & OPENING ANIMATION
@@ -4308,9 +4403,128 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <button type="button" id="bulkDetectSubmissionBtn" class="bulk-detect-sub-btn" onclick="detectSubmissionTypesForFiltered()" title="Scan filtered URLs to classify backlink type (Profile, Blog Comment, Guest Post, Directory, Forum, Web 2.0, etc.)">
               &#x1F50D; Detect Submission Type
             </button>
+            <button type="button" id="bulkOpenAgentBtn" class="bulk-launch-agent-btn" onclick="toggleAgentCampaignPanel()" title="Create a Project Campaign so the Local Chrome Agent submits backlinks on filtered URLs one by one">
+              &#x1F916; Start Backlink Agent
+            </button>
             <button type="button" id="bulkExportFilteredBtn" class="bulk-export-filtered-btn" onclick="exportBulkResultsCsv(true)">
               Export Filtered CSV (<span id="bulkExportFilteredCount">0</span>)
             </button>
+          </div>
+        </div>
+
+        <!-- Option 1: Project Intake + Local Visible-Chrome Agent Queue Console -->
+        <div id="agentCampaignPanel" class="agent-campaign-panel" style="display: none;">
+          <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; flex-wrap: wrap;">
+            <div>
+              <h3 style="margin: 0; font-size: 1.05rem; color: #0f172a; font-family: 'Outfit', sans-serif;">
+                &#x1F916; Autonomous Backlink Submission Agent (Visible Chrome Mode)
+              </h3>
+              <p style="margin: 0.2rem 0 0; font-size: 0.82rem; color: #64748b;">
+                Enter your target project website URL below. We auto-fill your Project Kit, queue your filtered High-Quality URLs, and give you a 1-line command to launch visible Chrome step-by-step.
+              </p>
+            </div>
+            <button type="button" class="bulk-clear-btn" style="padding: 0.35rem 0.75rem; font-size: 0.76rem;" onclick="toggleAgentCampaignPanel()">Close</button>
+          </div>
+
+          <div style="display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; margin-top: 0.9rem;">
+            <input type="text" id="agentProjectUrlInput" placeholder="https://your-project-website.com" style="flex: 1; min-width: 240px; padding: 0.58rem 0.85rem; border: 1.5px solid #94a3b8; border-radius: 10px; font-size: 0.88rem; font-weight: 600;" />
+            <button type="button" id="agentAutofillBtn" class="bulk-detect-sub-btn" onclick="autofillAgentProjectKit()">
+              &#x2728; Auto-Fill From Website
+            </button>
+            <button type="button" id="agentCreateCampaignBtn" class="bulk-export-filtered-btn" onclick="createBacklinkAgentCampaign()">
+              &#x1F680; Queue Filtered URLs &amp; Generate Agent Command
+            </button>
+          </div>
+
+          <div class="agent-form-grid">
+            <div class="agent-field">
+              <label>Brand / Business Name</label>
+              <input type="text" id="agentBrandName" placeholder="e.g. RizeWorld Digital" />
+            </div>
+            <div class="agent-field">
+              <label>Campaign Signup Email</label>
+              <input type="email" id="agentContactEmail" placeholder="seo-campaigns@yourdomain.com" />
+            </div>
+            <div class="agent-field">
+              <label>Username / Handle</label>
+              <input type="text" id="agentUsername" placeholder="rizeworld_official" />
+            </div>
+            <div class="agent-field">
+              <label>Signup Password</label>
+              <input type="text" id="agentSignupPassword" placeholder="Auto-generated strong password" />
+            </div>
+            <div class="agent-field">
+              <label>Primary Category / Niche</label>
+              <input type="text" id="agentCategory" placeholder="Marketing &amp; SEO" />
+            </div>
+            <div class="agent-field">
+              <label>Anchor Keywords (comma-separated)</label>
+              <input type="text" id="agentKeywords" placeholder="SEO Tools, Domain Authority, Marketing" />
+            </div>
+            <div class="agent-field">
+              <label>Phone (Optional for Business Listings)</label>
+              <input type="text" id="agentPhone" placeholder="+91 ..." />
+            </div>
+            <div class="agent-field">
+              <label>City / Country (Optional)</label>
+              <input type="text" id="agentCityCountry" placeholder="Jaipur, India" />
+            </div>
+          </div>
+          <div class="agent-form-grid" style="grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));">
+            <div class="agent-field">
+              <label>Short Profile Bio (~160 chars)</label>
+              <textarea id="agentShortBio" rows="2" placeholder="Concise bio placed in profile &amp; bookmarking submissions..."></textarea>
+            </div>
+            <div class="agent-field">
+              <label>Long Description / Pitch (~350-500 chars)</label>
+              <textarea id="agentLongDesc" rows="2" placeholder="Detailed description for directories, business listings &amp; guest pitches..."></textarea>
+            </div>
+          </div>
+
+          <!-- Live Campaign Runner Monitor (Shown once Campaign Queue is created) -->
+          <div id="agentLiveConsole" style="display: none; margin-top: 1.1rem; padding-top: 1rem; border-top: 1px dashed #cbd5e1;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+              <div style="font-size: 0.85rem; font-weight: 700; color: #0f172a;">
+                Active Campaign: <span id="agentActiveCampaignId" style="color: #4f46e5; font-family: 'JetBrains Mono', monospace;"></span>
+                <span id="agentLivePollBadge" style="margin-left: 0.5rem; font-size: 0.74rem; color: #15803d;">&#x25CF; Live Sync Active</span>
+              </div>
+              <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+                <button type="button" class="bulk-clear-btn" style="padding: 0.36rem 0.75rem; font-size: 0.76rem;" onclick="refreshActiveAgentCampaign()">&#x21BB; Refresh Status</button>
+                <button type="button" class="bulk-export-filtered-btn" style="padding: 0.36rem 0.8rem; font-size: 0.76rem;" onclick="exportAgentCampaignCsv()">Export Backlink Proof CSV</button>
+              </div>
+            </div>
+
+            <div class="agent-cmd-box">
+              <div style="word-break: break-all;">
+                <div style="font-size: 0.68rem; color: #94a3b8; margin-bottom: 0.2rem;">RUN THIS IN YOUR MAC / PC PROJECT TERMINAL TO OPEN VISIBLE CHROME AGENT:</div>
+                <code id="agentCliCommandText">./dataengine agent run --campaign ...</code>
+              </div>
+              <button type="button" class="bulk-export-filtered-btn" style="background: #4f46e5;" onclick="copyAgentCliCommand()">Copy Command</button>
+            </div>
+
+            <div class="bulk-summary-strip" style="margin-bottom: 0.9rem;">
+              <div class="bulk-stat-chip"><span class="bulk-stat-label">Queued Total</span><span class="bulk-stat-val" id="agentStatTotal">0</span></div>
+              <div class="bulk-stat-chip"><span class="bulk-stat-label">Pending</span><span class="bulk-stat-val" id="agentStatPending">0</span></div>
+              <div class="bulk-stat-chip"><span class="bulk-stat-label">Running Now</span><span class="bulk-stat-val" id="agentStatRunning" style="color:#1d4ed8;">0</span></div>
+              <div class="bulk-stat-chip"><span class="bulk-stat-label">Submitted / Live</span><span class="bulk-stat-val" id="agentStatCompleted" style="color:#15803d;">0</span></div>
+              <div class="bulk-stat-chip"><span class="bulk-stat-label">Needs Your Action</span><span class="bulk-stat-val" id="agentStatNeedsAction" style="color:#b45309;">0</span></div>
+            </div>
+
+            <div class="bulk-table-wrap" style="max-height: 360px; overflow-y: auto;">
+              <table class="bulk-table">
+                <thead>
+                  <tr>
+                    <th style="width: 50px;">#</th>
+                    <th>Target Site &amp; Type</th>
+                    <th>Agent Status</th>
+                    <th>Submitted / Action URL</th>
+                    <th>Latest Step Log</th>
+                    <th>Manual Action</th>
+                  </tr>
+                </thead>
+                <tbody id="agentTasksTableBody"></tbody>
+              </table>
+            </div>
           </div>
         </div>
 
@@ -5818,6 +6032,281 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       URL.revokeObjectURL(url);
     }
 
+    window._activeAgentCampaignId = '';
+    window._activeAgentCampaignData = null;
+    window._agentPollTimer = null;
+
+    function toggleAgentCampaignPanel() {
+      const panel = document.getElementById('agentCampaignPanel');
+      if (!panel) return;
+      const isHidden = panel.style.display === 'none' || !panel.style.display;
+      panel.style.display = isHidden ? 'block' : 'none';
+      if (isHidden) {
+        const pInput = document.getElementById('agentProjectUrlInput');
+        if (pInput && !pInput.value) pInput.focus();
+      }
+    }
+
+    async function autofillAgentProjectKit() {
+      const urlEl = document.getElementById('agentProjectUrlInput');
+      const errBanner = document.getElementById('errorBanner');
+      if (errBanner) errBanner.style.display = 'none';
+      const rawUrl = urlEl ? urlEl.value.trim() : '';
+      if (!rawUrl) {
+        if (urlEl) urlEl.focus();
+        return;
+      }
+      const btn = document.getElementById('agentAutofillBtn');
+      const origTxt = btn ? btn.innerHTML : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Scanning Website...';
+      }
+      try {
+        const resp = await fetch('/api/agent/autofill-project', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ project_url: rawUrl, fetch_live: true })
+        });
+        const data = await safeParseJsonResponse(resp);
+        if (!resp.ok || data.status === 'FAILED') {
+          throw new Error(data.error_message || `HTTP Error ${resp.status}`);
+        }
+        const kit = data.project_kit || {};
+        if (urlEl && kit.project_url) urlEl.value = kit.project_url;
+        const setVal = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined && v !== null) el.value = v; };
+        setVal('agentBrandName', kit.brand_name || '');
+        setVal('agentContactEmail', kit.contact_email || '');
+        setVal('agentUsername', kit.username || '');
+        setVal('agentSignupPassword', kit.signup_password || '');
+        setVal('agentCategory', kit.category || '');
+        setVal('agentKeywords', Array.isArray(kit.anchor_keywords) ? kit.anchor_keywords.join(', ') : '');
+        setVal('agentPhone', kit.phone || '');
+        setVal('agentCityCountry', [kit.city, kit.country].filter(Boolean).join(', '));
+        setVal('agentShortBio', kit.short_bio || '');
+        setVal('agentLongDesc', kit.long_description || '');
+      } catch (err) {
+        if (errBanner) {
+          errBanner.textContent = `Project Auto-Fill Error: ${err.message}`;
+          errBanner.style.display = 'block';
+        }
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = origTxt || '&#x2728; Auto-Fill From Website';
+        }
+      }
+    }
+
+    async function createBacklinkAgentCampaign() {
+      const errBanner = document.getElementById('errorBanner');
+      if (errBanner) errBanner.style.display = 'none';
+
+      const urlEl = document.getElementById('agentProjectUrlInput');
+      const projectUrl = urlEl ? urlEl.value.trim() : '';
+      if (!projectUrl) {
+        if (errBanner) {
+          errBanner.textContent = 'Please enter your target Project Website URL first.';
+          errBanner.style.display = 'block';
+        }
+        if (urlEl) urlEl.focus();
+        return;
+      }
+
+      const allRows = window._lastBulkResults || [];
+      const criteria = getBulkFilterCriteria();
+      const filteredTargets = allRows.filter(item => matchesBulkCriteria(item, criteria));
+      if (!filteredTargets.length) {
+        if (errBanner) {
+          errBanner.textContent = `No filtered URLs match DA > ${criteria.minDa}, PA > ${criteria.minPa}, Spam < ${criteria.maxSpam}% to queue.`;
+          errBanner.style.display = 'block';
+        }
+        return;
+      }
+
+      const cityCountry = (document.getElementById('agentCityCountry')?.value || '').split(',');
+      const overrides = {
+        brand_name: (document.getElementById('agentBrandName')?.value || '').trim(),
+        contact_email: (document.getElementById('agentContactEmail')?.value || '').trim(),
+        username: (document.getElementById('agentUsername')?.value || '').trim(),
+        signup_password: (document.getElementById('agentSignupPassword')?.value || '').trim(),
+        category: (document.getElementById('agentCategory')?.value || '').trim(),
+        anchor_keywords: (document.getElementById('agentKeywords')?.value || '')
+          .split(',').map(s => s.trim()).filter(Boolean),
+        phone: (document.getElementById('agentPhone')?.value || '').trim(),
+        city: (cityCountry[0] || '').trim(),
+        country: (cityCountry.slice(1).join(',') || '').trim(),
+        short_bio: (document.getElementById('agentShortBio')?.value || '').trim(),
+        long_description: (document.getElementById('agentLongDesc')?.value || '').trim()
+      };
+
+      const btn = document.getElementById('agentCreateCampaignBtn');
+      const origTxt = btn ? btn.innerHTML : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Creating Campaign Queue...';
+      }
+      try {
+        const resp = await fetch('/api/agent/campaigns', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            project_url: projectUrl,
+            overrides: overrides,
+            targets: filteredTargets
+          })
+        });
+        const data = await safeParseJsonResponse(resp);
+        if (!resp.ok || data.status === 'FAILED') {
+          throw new Error(data.error_message || `HTTP Error ${resp.status}`);
+        }
+        window._activeAgentCampaignId = data.campaign_id;
+        renderAgentCampaignState(data);
+        startAgentCampaignPolling();
+      } catch (err) {
+        if (errBanner) {
+          errBanner.textContent = `Campaign Creation Error: ${err.message}`;
+          errBanner.style.display = 'block';
+        }
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = origTxt || '&#x1F680; Queue Filtered URLs &amp; Generate Agent Command';
+        }
+      }
+    }
+
+    function startAgentCampaignPolling() {
+      if (window._agentPollTimer) clearInterval(window._agentPollTimer);
+      window._agentPollTimer = setInterval(() => {
+        if (!window._activeAgentCampaignId) return;
+        refreshActiveAgentCampaign(true);
+      }, 3500);
+    }
+
+    async function refreshActiveAgentCampaign(silent) {
+      if (!window._activeAgentCampaignId) return;
+      try {
+        const resp = await fetch(`/api/agent/campaigns/${encodeURIComponent(window._activeAgentCampaignId)}`);
+        if (!resp.ok) return;
+        const data = await safeParseJsonResponse(resp);
+        if (data && data.campaign_id) {
+          renderAgentCampaignState(data);
+          const s = data.summary || {};
+          if (s.total > 0 && s.pending === 0 && s.running === 0 && window._agentPollTimer) {
+            clearInterval(window._agentPollTimer);
+            window._agentPollTimer = null;
+          }
+        }
+      } catch (_e) {
+        if (!silent) console.error(_e);
+      }
+    }
+
+    function renderAgentCampaignState(camp) {
+      window._activeAgentCampaignData = camp;
+      const consoleBox = document.getElementById('agentLiveConsole');
+      if (consoleBox) consoleBox.style.display = 'block';
+
+      safeSetText('agentActiveCampaignId', camp.campaign_id || '');
+      const originUrl = window.location.origin || 'https://rizemetricstool.com';
+      safeSetText(
+        'agentCliCommandText',
+        `./dataengine agent run --campaign ${camp.campaign_id} --server ${originUrl}`
+      );
+
+      const s = camp.summary || {};
+      safeSetText('agentStatTotal', String(s.total || 0));
+      safeSetText('agentStatPending', String(s.pending || 0));
+      safeSetText('agentStatRunning', String(s.running || 0));
+      safeSetText('agentStatCompleted', String(s.completed_total || 0));
+      safeSetText('agentStatNeedsAction', String(s.needs_user_action || 0));
+
+      const tbody = document.getElementById('agentTasksTableBody');
+      if (!tbody) return;
+      const tasks = camp.tasks || [];
+      tbody.innerHTML = tasks.map(t => {
+        const st = (t.status || 'PENDING').toUpperCase();
+        const stCls = 'agent-st-' + st.toLowerCase();
+        const proofUrl = t.submitted_backlink_url || t.action_url || t.target_url || '';
+        const logs = Array.isArray(t.step_log) && t.step_log.length ? t.step_log[t.step_log.length - 1] : (t.notes || '');
+        return `
+          <tr>
+            <td style="font-weight: 700; color: #64748b;">${t.order_index}</td>
+            <td>
+              <div style="font-weight: 700; color: #0f172a;">${escapeHtml(t.domain_name || '')} <span style="font-size:0.72rem; color:#64748b;">(DA ${Number(t.lp_da_display || 0).toFixed(1)})</span></div>
+              <div style="font-size: 0.74rem; color: #4f46e5; font-weight: 700;">${escapeHtml(t.submission_type || '')}</div>
+            </td>
+            <td><span class="agent-status-badge ${stCls}">${escapeHtml(st)}</span></td>
+            <td style="font-size: 0.78rem; word-break: break-all;">
+              <a href="${escapeHtml(proofUrl)}" target="_blank" rel="noopener noreferrer" style="color: #0284c7; font-weight: 600;">${escapeHtml(proofUrl)}</a>
+            </td>
+            <td style="font-size: 0.75rem; color: #475569;">${escapeHtml(logs)}</td>
+            <td style="white-space: nowrap;">
+              <button type="button" class="bulk-clear-btn" style="padding: 0.24rem 0.55rem; font-size: 0.72rem; color: #15803d; border-color: #bbf7d0;" onclick="manualUpdateAgentTask('${escapeHtml(t.task_id)}', 'SUBMITTED')">&#x2713; Done</button>
+              <button type="button" class="bulk-clear-btn" style="padding: 0.24rem 0.55rem; font-size: 0.72rem;" onclick="manualUpdateAgentTask('${escapeHtml(t.task_id)}', 'SKIPPED')">Skip</button>
+            </td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    async function manualUpdateAgentTask(taskId, newStatus) {
+      if (!window._activeAgentCampaignId || !taskId) return;
+      try {
+        await fetch('/api/agent/update-task', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            campaign_id: window._activeAgentCampaignId,
+            task_id: taskId,
+            status: newStatus,
+            log_line: `Marked ${newStatus} from Web Dashboard`
+          })
+        });
+        refreshActiveAgentCampaign(true);
+      } catch (_e) {}
+    }
+
+    function copyAgentCliCommand() {
+      const cmdEl = document.getElementById('agentCliCommandText');
+      if (!cmdEl) return;
+      const txt = cmdEl.textContent || '';
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt);
+      }
+    }
+
+    function exportAgentCampaignCsv() {
+      const camp = window._activeAgentCampaignData;
+      if (!camp || !Array.isArray(camp.tasks) || !camp.tasks.length) return;
+      const headers = ['Order', 'Target Site', 'Domain', 'DA', 'PA', 'Spam Score (%)', 'Submission Type', 'Agent Status', 'Submitted / Action URL', 'Notes'];
+      const lines = [headers.join(',')];
+      camp.tasks.forEach(t => {
+        lines.push([
+          t.order_index,
+          `"${String(t.target_url || '').replace(/"/g, '""')}"`,
+          `"${String(t.domain_name || '').replace(/"/g, '""')}"`,
+          Number(t.lp_da_display || 0).toFixed(1),
+          Number(t.target_pa_display || 0).toFixed(1),
+          Number(t.moz_spam_score_pct || 1).toFixed(1),
+          `"${String(t.submission_type || '').replace(/"/g, '""')}"`,
+          `"${String(t.status || '').replace(/"/g, '""')}"`,
+          `"${String(t.submitted_backlink_url || t.action_url || '').replace(/"/g, '""')}"`,
+          `"${String(t.notes || '').replace(/"/g, '""')}"`
+        ].join(','));
+      });
+      const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `rizemetrics-agent-campaign-${camp.campaign_id}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
     async function executeCheck(url, forceRefreshOverride) {
       if (!url || !url.trim()) {
         document.getElementById('urlInput').focus();
@@ -6316,6 +6805,16 @@ def handle_web_request(
                 "count": len(hist),
             }
 
+        if path.startswith("/api/agent/campaigns/"):
+            camp_id = path.split("/api/agent/campaigns/", 1)[1].strip("/")
+            camp_doc = get_agent_campaign(camp_id, include_secrets=False)
+            if camp_doc is None:
+                return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": f"Campaign not found: {camp_id}",
+                }
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", camp_doc
+
         if path == "/api/check":
             raw_url = (query.get("url") or [""])[0].strip()
             if not raw_url:
@@ -6471,6 +6970,102 @@ def handle_web_request(
             )
             code = int(HTTPStatus.OK) if sub_payload.get("status") == "COMPLETED" else int(HTTPStatus.BAD_REQUEST)
             return code, "application/json; charset=utf-8", sub_payload
+
+        if path == "/api/agent/autofill-project":
+            try:
+                body = json.loads(raw_body or "{}")
+            except json.JSONDecodeError:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Invalid JSON request body.",
+                }
+            proj_url = str(body.get("project_url") or body.get("url") or "").strip()
+            if not proj_url:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Please enter your project website URL.",
+                }
+            fetch_live = bool(body.get("fetch_live", True))
+            try:
+                kit = build_project_kit(proj_url, fetch_live=fetch_live, overrides=body.get("overrides"))
+                return int(HTTPStatus.OK), "application/json; charset=utf-8", {
+                    "status": "COMPLETED",
+                    "project_kit": kit,
+                }
+            except Exception as exc:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": str(exc),
+                }
+
+        if path == "/api/agent/campaigns":
+            try:
+                body = json.loads(raw_body or "{}")
+            except json.JSONDecodeError:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Invalid JSON request body.",
+                }
+            proj_url = str(body.get("project_url") or "").strip()
+            targets = body.get("targets")
+            if not proj_url or not isinstance(targets, list) or not targets:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Both project_url and non-empty targets list are required.",
+                }
+            fetch_live = bool(body.get("fetch_live", False))
+            try:
+                kit = build_project_kit(proj_url, fetch_live=fetch_live, overrides=body.get("overrides"))
+                camp_payload = create_agent_campaign(project_kit=kit, target_items=targets)
+                return int(HTTPStatus.OK), "application/json; charset=utf-8", camp_payload
+            except Exception as exc:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": str(exc),
+                }
+
+        if path == "/api/agent/next-task":
+            try:
+                body = json.loads(raw_body or "{}")
+            except json.JSONDecodeError:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Invalid JSON request body.",
+                }
+            camp_id = str(body.get("campaign_id") or "").strip()
+            worker_id = str(body.get("worker_id") or "local-chrome").strip()
+            claim_res = claim_next_agent_task(camp_id, worker_id=worker_id)
+            code = int(HTTPStatus.NOT_FOUND) if claim_res.get("status") == "NOT_FOUND" else int(HTTPStatus.OK)
+            return code, "application/json; charset=utf-8", claim_res
+
+        if path == "/api/agent/update-task":
+            try:
+                body = json.loads(raw_body or "{}")
+            except json.JSONDecodeError:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Invalid JSON request body.",
+                }
+            camp_id = str(body.get("campaign_id") or "").strip()
+            task_id = str(body.get("task_id") or "").strip()
+            new_st = str(body.get("status") or "PENDING").strip()
+            updated = update_agent_task(
+                campaign_id=camp_id,
+                task_id=task_id,
+                status=new_st,
+                submitted_backlink_url=str(body.get("submitted_backlink_url") or ""),
+                notes=str(body.get("notes") or ""),
+                log_line=str(body.get("log_line") or ""),
+            )
+            if updated is None:
+                return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Campaign or task not found.",
+                }
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", {
+                "status": "OK",
+                "task": updated,
+            }
 
         return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", {
             "status": "FAILED",

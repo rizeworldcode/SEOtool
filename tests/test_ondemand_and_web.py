@@ -727,3 +727,171 @@ def test_cli_authority_check_and_db_invariance():
 
     sha_after = compute_db_sha256("./data/linkpilot.db")
     assert sha_after == DATABASE_LINEAGE["post_m5_baseline"]
+
+
+def test_backlink_agent_campaign_queue_and_dom_planner():
+    """
+    Verify Option 1 Backlink Submission Agent end-to-end:
+      - Dashboard includes `#agentCampaignPanel` and `#bulkOpenAgentBtn`
+      - Project Kit HTML auto-extractor parses Brand, Bio, Email, Phone, and Category
+      - REST API `/api/agent/autofill-project`, `/api/agent/campaigns`, `/api/agent/next-task`,
+        and `/api/agent/update-task` execute full queue lifecycle
+      - Safe DOM planner maps fields accurately while strictly pausing on CAPTCHAs/Turnstile
+      - `dataengine agent --help` preserves database invariance
+    """
+    from app.agent.dom_planner import detect_human_verification_gate, plan_form_actions
+    from app.agent.project_kit import extract_project_kit_from_html
+
+    # 1. Dashboard UI elements
+    code, _, html = handle_web_request("GET", "/", db_path="./data/linkpilot.db")
+    assert code == 200
+    assert 'id="bulkOpenAgentBtn"' in html
+    assert 'id="agentCampaignPanel"' in html
+    assert "createBacklinkAgentCampaign" in html
+
+    # 2. Project Kit HTML extraction
+    sample_html = """
+    <html>
+      <head>
+        <title>RizeWorld Digital | SEO &amp; AI Marketing Agency</title>
+        <meta name="description" content="Award-winning SEO and digital marketing institute helping brands grow organic traffic." />
+      </head>
+      <body>
+        <h1>Grow Organic Traffic With RizeWorld</h1>
+        <p>RizeWorld provides practical SEO tools, digital marketing training, and ethical authority building solutions for modern businesses worldwide.</p>
+        <a href="mailto:team@rizeworld.in">Email Us</a>
+        <a href="tel:+919876543210">Call</a>
+      </body>
+    </html>
+    """
+    kit = extract_project_kit_from_html("https://rizeworld.in", "rizeworld.in", html_text=sample_html)
+    assert kit["project_url"] == "https://rizeworld.in/"
+    assert "RizeWorld" in kit["brand_name"]
+    assert kit["contact_email"] == "team@rizeworld.in"
+    assert kit["phone"] == "+919876543210"
+    assert kit["category"] == "Marketing & SEO"
+
+    # 3. Autofill API (offline mode)
+    af_req = json.dumps({"project_url": "https://rizeworld.in", "fetch_live": False})
+    code, _, af_res = handle_web_request("POST", "/api/agent/autofill-project", raw_body=af_req)
+    assert code == 200
+    assert af_res["status"] == "COMPLETED"
+    assert af_res["project_kit"]["domain_name"] == "rizeworld.in"
+
+    # 4. Campaign creation -> Claim task -> Update task -> Queue empty
+    camp_req = json.dumps({
+        "project_url": "https://rizeworld.in",
+        "fetch_live": False,
+        "overrides": {"brand_name": "RizeWorld", "contact_email": "seo@rizeworld.in"},
+        "targets": [
+            {
+                "target_url": "https://about.me/",
+                "domain_name": "about.me",
+                "lp_da_display": 85.0,
+                "target_pa_display": 72.0,
+                "moz_spam_score_pct": 1.0,
+            },
+            {
+                "target_url": "https://brownbook.net/",
+                "domain_name": "brownbook.net",
+                "lp_da_display": 64.0,
+                "target_pa_display": 58.0,
+                "moz_spam_score_pct": 3.0,
+            },
+        ],
+    })
+    code, _, camp_res = handle_web_request("POST", "/api/agent/campaigns", raw_body=camp_req)
+    assert code == 200
+    camp_id = camp_res["campaign_id"]
+    assert camp_res["summary"]["total"] == 2
+    assert camp_res["summary"]["pending"] == 2
+    assert camp_res["project_kit"]["signup_password"] == "********"
+
+    # Claim Task #1
+    code, _, claim1 = handle_web_request(
+        "POST", "/api/agent/next-task", raw_body=json.dumps({"campaign_id": camp_id, "worker_id": "pytest-worker"})
+    )
+    assert code == 200
+    assert claim1["status"] == "OK"
+    t1_id = claim1["task"]["task_id"]
+    assert claim1["task"]["submission_type"] == "Profile Creation"
+    assert claim1["project_kit"]["signup_password"] != "********"
+
+    # Update Task #1 -> LIVE_VERIFIED
+    code, _, upd1 = handle_web_request(
+        "POST",
+        "/api/agent/update-task",
+        raw_body=json.dumps({
+            "campaign_id": camp_id,
+            "task_id": t1_id,
+            "status": "LIVE_VERIFIED",
+            "submitted_backlink_url": "https://about.me/rizeworld",
+            "log_line": "Verified live profile backlink",
+        }),
+    )
+    assert code == 200
+    assert upd1["task"]["status"] == "LIVE_VERIFIED"
+
+    # Claim Task #2 -> NEEDS_USER_ACTION
+    code, _, claim2 = handle_web_request(
+        "POST", "/api/agent/next-task", raw_body=json.dumps({"campaign_id": camp_id, "worker_id": "pytest-worker"})
+    )
+    assert claim2["status"] == "OK"
+    t2_id = claim2["task"]["task_id"]
+    handle_web_request(
+        "POST",
+        "/api/agent/update-task",
+        raw_body=json.dumps({
+            "campaign_id": camp_id,
+            "task_id": t2_id,
+            "status": "NEEDS_USER_ACTION",
+            "notes": "Cloudflare Turnstile human verification detected",
+        }),
+    )
+
+    # Next claim should report QUEUE_EMPTY
+    code, _, claim3 = handle_web_request(
+        "POST", "/api/agent/next-task", raw_body=json.dumps({"campaign_id": camp_id})
+    )
+    assert claim3["status"] == "QUEUE_EMPTY"
+
+    code, _, camp_state = handle_web_request("GET", f"/api/agent/campaigns/{camp_id}")
+    assert code == 200
+    assert camp_state["summary"]["completed_total"] == 1
+    assert camp_state["summary"]["needs_user_action"] == 1
+
+    # 5. Anti-bot / CAPTCHA gate guard & DOM planner verification
+    assert detect_human_verification_gate('<div class="cf-turnstile"></div>', "https://ex.com", "Register")["gated"] is True
+    assert detect_human_verification_gate('<div class="g-recaptcha"></div>', "https://ex.com", "Sign Up")["gated"] is True
+    assert detect_human_verification_gate("<html><body><form></form></body></html>", "https://ex.com", "Submit URL")["gated"] is False
+
+    plan = plan_form_actions(
+        {
+            "page_title": "Add Your Business Directory Listing",
+            "h1": "Submit Business",
+            "fields": [
+                {"selector": "#biz_name", "tag": "input", "type": "text", "name": "business_name", "label": "Business Name"},
+                {"selector": "#web_url", "tag": "input", "type": "url", "name": "website", "label": "Website URL"},
+                {"selector": "#email", "tag": "input", "type": "email", "name": "email", "label": "Email"},
+                {"selector": "#captcha_box", "tag": "input", "type": "text", "name": "g-recaptcha-response", "label": "Captcha"},
+                {"selector": "#desc", "tag": "textarea", "type": "textarea", "name": "description", "label": "Business Description"},
+                {"selector": "#agree", "tag": "input", "type": "checkbox", "name": "agree_terms", "label": "I agree to terms"},
+            ],
+            "buttons": [{"selector": "#submit_btn", "type": "submit", "text": "Submit Listing"}],
+            "links": [],
+        },
+        project_kit=kit,
+        submission_type="Business Listing",
+    )
+    assert plan["mode"] == "FILL_AND_SUBMIT"
+    assert plan["submit_selector"] == "#submit_btn"
+    filled_selectors = {f["selector"] for f in plan["fills"]}
+    assert {"#biz_name", "#web_url", "#email", "#desc", "#agree"}.issubset(filled_selectors)
+    assert "#captcha_box" not in filled_selectors
+
+    # 6. CLI `agent --help` DB invariance
+    sha_b = compute_db_sha256("./data/linkpilot.db")
+    cli_res = runner.invoke(cli_app, ["agent", "--help"])
+    assert cli_res.exit_code == 0
+    assert "run" in cli_res.output
+    assert compute_db_sha256("./data/linkpilot.db") == sha_b
