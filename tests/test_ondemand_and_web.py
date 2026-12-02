@@ -912,6 +912,75 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
     assert {"#biz_name", "#web_url", "#email", "#desc", "#agree"}.issubset(filled_selectors)
     assert "#captcha_box" not in filled_selectors
 
+    # Pinterest <input type="date"> Birthday + BandLab 3-box DOB + Vimeo Upload trap + Google SSO wall
+    pin_plan = plan_form_actions(
+        {
+            "page_title": "Welcome to Pinterest",
+            "h1": "Welcome to Pinterest",
+            "fields": [
+                {"selector": "#email", "tag": "input", "type": "email", "name": "id", "label": "Email"},
+                {"selector": "#password", "tag": "input", "type": "password", "name": "password", "label": "Password"},
+                {"selector": "#birthdate", "tag": "input", "type": "date", "name": "birthdate", "label": "Birthday"},
+            ],
+            "buttons": [
+                {"selector": "#cont", "type": "submit", "text": "Continue"},
+                {"selector": "#goog", "type": "button", "text": "Continue with Google"},
+            ],
+            "links": [],
+        },
+        project_kit=kit,
+        submission_type="Pinterest / Behance",
+    )
+    dob_fill = next(f for f in pin_plan["fills"] if f["selector"] == "#birthdate")
+    assert dob_fill["action"] == "fill_date"
+    assert dob_fill["value"] == "1995-05-15"
+    assert pin_plan["submit_selector"] == "#cont"
+
+    bl_plan = plan_form_actions(
+        {
+            "page_title": "BandLab Sign Up",
+            "h1": "Sign Up",
+            "fields": [
+                {"selector": "#em", "tag": "input", "type": "email", "name": "email", "label": "Email"},
+                {"selector": "#d1", "tag": "input", "type": "text", "label": "Date of birth", "maxlength": 2},
+                {"selector": "#d2", "tag": "input", "type": "text", "label": "Date of birth", "maxlength": 2},
+                {"selector": "#d3", "tag": "input", "type": "text", "label": "Date of birth", "maxlength": 4},
+            ],
+            "buttons": [{"selector": "#sub", "type": "submit", "text": "Sign up"}],
+            "links": [],
+        },
+        project_kit=kit,
+        submission_type="Profile Creation",
+    )
+    bl_vals = {f["selector"]: f["value"] for f in bl_plan["fills"]}
+    assert bl_vals["#d1"] == "05"
+    assert bl_vals["#d2"] == "15"
+    assert bl_vals["#d3"] == "1995"
+
+    vimeo_plan = plan_form_actions(
+        {
+            "page_title": "Join Vimeo",
+            "h1": "Join",
+            "fields": [],
+            "buttons": [
+                {"selector": "#up_btn", "type": "button", "text": "Upload from computer"},
+                {"selector": "#join_btn", "type": "button", "text": "Join with email"},
+            ],
+            "links": [],
+        },
+        project_kit=kit,
+        submission_type="Video Submission",
+    )
+    assert vimeo_plan["nav_selector"] == "#join_btn"
+
+    sso_gate = detect_human_verification_gate("", "https://accounts.google.com/v3/signin/challenge/pwd", "Sign in - Google Accounts")
+    assert sso_gate["gated"] is True
+    assert sso_gate["gate_type"] == "SSO_LOGIN_WALL"
+
+    code, _, reset_res = handle_web_request("POST", "/api/agent/reset-tasks", raw_body=json.dumps({"campaign_id": camp_id}))
+    assert code == 200
+    assert reset_res["reset_count"] == 1
+
     # 6. CLI `agent --help` DB invariance
     sha_b = compute_db_sha256("./data/linkpilot.db")
     cli_res = runner.invoke(cli_app, ["agent", "--help"])

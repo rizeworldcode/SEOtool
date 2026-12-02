@@ -373,3 +373,35 @@ def update_agent_task(
             logger.debug(f"MongoDB task update skipped: {exc}")
 
     return updated_task
+
+
+def reset_unfinished_agent_tasks(campaign_id: str) -> int:
+    """Reset RUNNING, FAILED, and NEEDS_USER_ACTION tasks back to PENDING for re-execution."""
+    if campaign_id.lower() == "latest":
+        resolved = _resolve_latest_campaign_id()
+        if not resolved:
+            return 0
+        campaign_id = resolved
+    _load_campaign_from_mongo_if_needed(campaign_id)
+    now_iso = _utc_now()
+    reset_count = 0
+
+    with _STORE_LOCK:
+        tasks = _RAM_TASKS.get(campaign_id) or []
+        for t in tasks:
+            if t.get("status") in ("RUNNING", "FAILED", "NEEDS_USER_ACTION"):
+                t["status"] = "PENDING"
+                t["updated_at"] = now_iso
+                reset_count += 1
+
+    db = _get_mongo_db()
+    if db is not None:
+        try:
+            res = db["agent_tasks"].update_many(
+                {"campaign_id": campaign_id, "status": {"$in": ["RUNNING", "FAILED", "NEEDS_USER_ACTION"]}},
+                {"$set": {"status": "PENDING", "updated_at": now_iso}},
+            )
+            reset_count = max(reset_count, int(res.modified_count))
+        except Exception as exc:
+            logger.debug(f"MongoDB reset_unfinished skipped: {exc}")
+    return reset_count

@@ -942,7 +942,8 @@ def agent_run(
     server: str = typer.Option("https://rizemetricstool.com", "--server", "-s", help="Dashboard server base URL (e.g. https://rizemetricstool.com or http://127.0.0.1:8501)"),
     headless: bool = typer.Option(False, "--headless", help="Run Chromium in headless mode (default opens visible Chrome)"),
     interactive: bool = typer.Option(False, "--interactive", help="Wait for terminal Enter on CAPTCHA/OTP gates (default is fully autonomous non-blocking queue)"),
-    skip_gated: bool = typer.Option(True, "--skip-gated/--wait-gated", help="Auto-advance past CAPTCHA/OTP gated sites after 16s window"),
+    skip_gated: bool = typer.Option(True, "--skip-gated/--wait-gated", help="Auto-advance past CAPTCHA/OTP gated sites after 12s window"),
+    reset_unfinished: bool = typer.Option(False, "--reset-unfinished", help="Re-queue FAILED and NEEDS_USER_ACTION tasks back to PENDING before starting"),
     confirm_before_submit: bool = typer.Option(False, "--confirm-before-submit", help="Pause for user confirmation before clicking final Submit"),
 ):
     """
@@ -955,6 +956,7 @@ def agent_run(
         headless=headless,
         skip_gated=skip_gated,
         interactive=interactive,
+        reset_unfinished=reset_unfinished,
         confirm_before_submit=confirm_before_submit,
     )
 

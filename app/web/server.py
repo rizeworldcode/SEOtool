@@ -40,6 +40,7 @@ from app.agent.campaign_store import (
     claim_next_agent_task,
     create_agent_campaign,
     get_agent_campaign,
+    reset_unfinished_agent_tasks,
     update_agent_task,
 )
 from app.agent.project_kit import build_project_kit
@@ -7065,6 +7066,21 @@ def handle_web_request(
             return int(HTTPStatus.OK), "application/json; charset=utf-8", {
                 "status": "OK",
                 "task": updated,
+            }
+
+        if path == "/api/agent/reset-tasks":
+            try:
+                body = json.loads(raw_body or "{}")
+            except json.JSONDecodeError:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Invalid JSON request body.",
+                }
+            camp_id = str(body.get("campaign_id") or "latest").strip()
+            count = reset_unfinished_agent_tasks(camp_id)
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", {
+                "status": "OK",
+                "reset_count": count,
             }
 
         return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", {
