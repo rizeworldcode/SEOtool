@@ -1,34 +1,35 @@
 """
-LinkPilot AI — Safe DOM Form Planner & Human-Verification Gate Detector.
+LinkPilot AI — Autonomous Multi-Step DOM Planner & Visible Human-Gate Detector.
 app/agent/dom_planner.py
 
-Responsibilities:
-  1. Detect CAPTCHAs, Cloudflare Turnstile, anti-bot challenges, and 2FA/OTP prompts
-     so the browser agent NEVER attempts to solve or bypass them — instead pausing
-     immediately (`NEEDS_USER_ACTION`) for the human user in visible Chrome.
-  2. Map extracted live DOM form controls (`input`, `textarea`, `select`, `button`, `a`)
-     to the user's Project Kit according to the 18-category submission playbook,
-     with optional Gemini API enhancement when `GEMINI_API_KEY` is configured.
+Handles modern React/Vue/SPA multi-step flows:
+  - Button & modal triggers ("Sign up with email", "Get started", "Create account", "Add Link")
+  - Multi-screen signup wizards (Email -> Continue -> Password -> Username -> Skip Survey -> Edit Profile)
+  - Standard & rich-text (`contenteditable`) forms across all 18 backlink submission types
+  - Strict safety: detects visible CAPTCHAs, Cloudflare Turnstile/interstitials, and OTP screens
+    without false-positiving on invisible background scripts, and NEVER attempts to bypass them.
 """
 
 from __future__ import annotations
 
+import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import httpx
 from loguru import logger
 
-HUMAN_GATE_HTML_MARKERS: tuple[tuple[str, str], ...] = (
-    ("cf-turnstile", "Cloudflare Turnstile human verification detected"),
-    ("challenges.cloudflare.com", "Cloudflare anti-bot challenge detected"),
-    ("cf-browser-verification", "Cloudflare browser verification gate detected"),
-    ("g-recaptcha", "Google reCAPTCHA widget detected"),
-    ("recaptcha/api", "Google reCAPTCHA challenge detected"),
-    ("h-captcha", "hCaptcha widget detected"),
-    ("hcaptcha.com/1/api.js", "hCaptcha challenge detected"),
-    ("altcha-widget", "Altcha proof-of-work challenge detected"),
-    ("arkoselabs.com", "Arkose FunCaptcha challenge detected"),
+HUMAN_GATE_WIDGET_MARKERS: tuple[tuple[str, str], ...] = (
+    ('class="cf-turnstile', "Cloudflare Turnstile human verification widget"),
+    ("class='cf-turnstile", "Cloudflare Turnstile human verification widget"),
+    ("challenges.cloudflare.com/turnstile", "Cloudflare Turnstile verification frame"),
+    ("cf-browser-verification", "Cloudflare browser verification gate"),
+    ('class="g-recaptcha', "Google reCAPTCHA checkbox widget"),
+    ("class='g-recaptcha", "Google reCAPTCHA checkbox widget"),
+    ("recaptcha/api2/bframe", "Google reCAPTCHA active challenge"),
+    ('class="h-captcha', "hCaptcha verification widget"),
+    ("class='h-captcha", "hCaptcha verification widget"),
+    ("altcha-widget", "Altcha verification widget"),
 )
 
 HUMAN_GATE_TITLE_MARKERS: tuple[tuple[str, str], ...] = (
@@ -36,42 +37,90 @@ HUMAN_GATE_TITLE_MARKERS: tuple[tuple[str, str], ...] = (
     ("attention required", "Cloudflare security block / verification page"),
     ("verify you are human", "Human verification gate active"),
     ("security check", "Website security check requires manual action"),
-    ("access denied", "Access denied / bot-firewall page"),
+    ("access denied", "Access denied / firewall page"),
 )
 
-OTP_AND_OAUTH_MARKERS: tuple[str, ...] = (
+OTP_TEXT_MARKERS: tuple[str, ...] = (
     "enter verification code",
+    "enter the verification code",
     "one-time password",
     "enter the 6-digit code",
+    "enter 6-digit code",
     "two-factor authentication",
-    "confirm your email to continue",
-    "check your inbox to verify",
+    "check your email for a code",
+    "we sent a verification code",
+    "confirm your email address to continue",
 )
 
-NAV_CTA_KEYWORDS_BY_TYPE: Dict[str, tuple[str, ...]] = {
-    "Guest Posting": ("write for us", "guest post", "contribute", "submit article", "become a contributor"),
-    "Article Submission": ("submit article", "publish article", "write", "new story", "register", "sign up"),
-    "Directory Submission": ("submit site", "submit url", "add url", "add site", "suggest site", "submit link"),
-    "Business Listing": ("add business", "add listing", "claim listing", "list your business", "register", "sign up"),
-    "Classifieds": ("post ad", "post free ad", "place ad", "publish ad", "free classifieds"),
-    "Forum Participation": ("register", "sign up", "create account", "join"),
-    "Question Answers (Q&A)": ("ask question", "sign up", "register", "join"),
-    "Social Bookmarking": ("submit link", "add bookmark", "sign up", "register"),
-    "Profile Creation": ("sign up", "register", "create account", "join", "get started"),
-    "Web 2.0 Blogs": ("start a blog", "create blog", "get started", "sign up", "register", "write"),
-    "Image Submission": ("upload", "upload image", "submit image", "sign up"),
-    "Infographic Submission": ("submit infographic", "upload", "sign up"),
-    "PDF / Doc Submission": ("upload", "upload document", "submit", "sign up"),
-    "Video Submission": ("upload", "sign up", "join", "register"),
-    "Digital PR / HARO": ("submit press release", "register", "sign up", "pitch"),
-}
+OAUTH_SKIP_TOKENS: tuple[str, ...] = (
+    "with google",
+    "with facebook",
+    "with apple",
+    "with microsoft",
+    "with twitter",
+    "with github",
+    "with discord",
+    "with linkedin",
+    "with spotify",
+    "single sign-on",
+    "continue with sso",
+    "log in with",
+)
 
-PROFILE_SETTINGS_KEYWORDS: tuple[str, ...] = (
+EMAIL_EXPAND_CTAS: tuple[str, ...] = (
+    "sign up with email",
+    "continue with email",
+    "register with email",
+    "use email",
+    "use your email",
+    "with email",
+)
+
+SURVEY_SKIP_CTAS: tuple[str, ...] = (
+    "skip for now",
+    "skip this",
+    "maybe later",
+    "do this later",
+    "not now",
+    "skip",
+)
+
+PROFILE_BIO_NAV_CTAS: tuple[str, ...] = (
     "edit profile",
     "profile settings",
     "account settings",
-    "my profile",
     "customize profile",
+    "add website",
+    "add link",
+    "new link",
+    "my profile",
+    "view profile",
+    "settings",
+)
+
+NAV_CTA_KEYWORDS_BY_TYPE: Dict[str, tuple[str, ...]] = {
+    "Guest Posting": ("write for us", "guest post", "contribute", "submit article", "become a contributor", "contact"),
+    "Article Submission": ("submit article", "publish article", "new story", "write", "create account", "sign up", "register"),
+    "Directory Submission": ("submit site", "submit url", "add url", "add site", "suggest site", "submit link", "add listing"),
+    "Business Listing": ("add business", "add listing", "claim listing", "list your business", "free listing", "register", "sign up"),
+    "Classifieds": ("post ad", "post free ad", "place ad", "publish ad", "post classified", "register"),
+    "Forum Participation": ("register", "sign up", "create account", "join", "new topic"),
+    "Question Answers (Q&A)": ("sign up", "register", "join", "ask question"),
+    "Social Bookmarking": ("sign up", "register", "get started", "submit link", "add bookmark", "create account"),
+    "Profile Creation": ("sign up", "register", "create account", "get started", "join", "claim your link", "create your page"),
+    "Web 2.0 Blogs": ("create your blog", "start a blog", "create blog", "get started", "sign up", "register", "start writing", "write"),
+    "Image Submission": ("sign up", "register", "upload", "start uploading", "join"),
+    "Infographic Submission": ("submit infographic", "upload", "sign up", "register"),
+    "PDF / Doc Submission": ("upload", "upload document", "sign up", "register", "join"),
+    "Video Submission": ("join", "sign up", "register", "get started", "upload"),
+    "Digital PR / HARO": ("submit press release", "register", "sign up", "get started"),
+    "Pinterest / Behance": ("sign up", "join", "register", "get started"),
+    "Reddit / Scoop.it": ("sign up", "register", "get started"),
+    "Blog Commenting": ("leave a comment", "add comment", "write a comment", "post comment", "reply"),
+}
+
+IGNORED_SELECT_TOKENS: tuple[str, ...] = (
+    "lang", "language", "locale", "hl", "currency", "sort", "order", "per_page", "filter", "theme",
 )
 
 
@@ -79,23 +128,39 @@ def detect_human_verification_gate(
     html_text: str,
     page_url: str = "",
     page_title: str = "",
+    dom_snapshot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Inspect page HTML and title for CAPTCHAs, anti-bot challenges, or email OTP gates.
-    When detected, automation MUST stop on this page and hand control to the user.
+    Detect active CAPTCHAs, Cloudflare Turnstile/interstitials, and OTP prompts.
+    Uses live visibility from `dom_snapshot` when available so background reCAPTCHA v3
+    scripts never falsely halt form filling.
     """
     title_low = (page_title or "").lower()
-    html_low = (html_text or "")[:250_000].lower()
-
     for tok, msg in HUMAN_GATE_TITLE_MARKERS:
         if tok in title_low:
             return {"gated": True, "gate_type": "ANTI_BOT", "reason": msg}
 
-    for tok, msg in HUMAN_GATE_HTML_MARKERS:
+    if dom_snapshot is not None:
+        vis_cap = dom_snapshot.get("visible_captcha_reason")
+        if vis_cap:
+            return {"gated": True, "gate_type": "CAPTCHA", "reason": str(vis_cap)}
+        vis_text = str(dom_snapshot.get("visible_text_sample") or "").lower()
+        for otp_tok in OTP_TEXT_MARKERS:
+            if otp_tok in vis_text:
+                return {
+                    "gated": True,
+                    "gate_type": "OTP_OR_EMAIL_VERIFY",
+                    "reason": f"Verification code / email confirmation required ('{otp_tok}')",
+                }
+        return {"gated": False, "gate_type": None, "reason": ""}
+
+    # Static HTML fallback (used in offline tests when live DOM geometry is unavailable)
+    html_low = (html_text or "")[:250_000].lower()
+    for tok, msg in HUMAN_GATE_WIDGET_MARKERS:
         if tok in html_low:
             return {"gated": True, "gate_type": "CAPTCHA", "reason": msg}
 
-    for otp_tok in OTP_AND_OAUTH_MARKERS:
+    for otp_tok in OTP_TEXT_MARKERS:
         if otp_tok in html_low:
             return {
                 "gated": True,
@@ -112,11 +177,8 @@ def generate_contextual_response(
     page_h1: str,
     submission_type: str,
 ) -> str:
-    """
-    Generate a genuine, relevant comment / answer / pitch tailored to the page topic.
-    Uses Gemini REST API when GEMINI_API_KEY is present; otherwise uses clean deterministic synthesis.
-    """
-    topic = (page_h1 or page_title or "this topic").strip()[:110]
+    """Generate a natural, topic-relevant comment, Q&A answer, or guest pitch."""
+    topic = (page_h1 or page_title or "this guide").strip()[:110]
     brand = project_kit.get("brand_name") or "our team"
     proj_url = project_kit.get("project_url") or ""
     short_bio = project_kit.get("short_bio") or ""
@@ -126,8 +188,8 @@ def generate_contextual_response(
         try:
             prompt = (
                 f"Write a concise, genuine, non-spammy 2-3 sentence {submission_type} contribution "
-                f"about '{topic}'. Add practical value to the discussion. "
-                f"Context about author: {brand} ({short_bio}). Do NOT use hashtags or salesy hype."
+                f"about '{topic}'. Add practical value. Author context: {brand} ({short_bio}). "
+                f"No hashtags or promotional hype."
             )
             resp = httpx.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}",
@@ -135,8 +197,7 @@ def generate_contextual_response(
                 timeout=6.0,
             )
             if resp.status_code == 200:
-                data = resp.json()
-                candidates = data.get("candidates") or []
+                candidates = (resp.json() or {}).get("candidates") or []
                 if candidates:
                     parts = ((candidates[0].get("content") or {}).get("parts") or [])
                     if parts and parts[0].get("text"):
@@ -146,15 +207,14 @@ def generate_contextual_response(
 
     if submission_type == "Guest Posting":
         return (
-            f"Hi Editorial Team, really enjoyed your coverage on '{topic}'. "
-            f"I lead content at {brand} ({proj_url}) and would love to contribute an original, "
-            f"data-backed guide for your readers. {short_bio}"
+            f"Hi Editorial Team, enjoyed reading '{topic}'. "
+            f"At {brand} ({proj_url}), we publish original research and actionable guides — "
+            f"we would love to contribute a fresh guest article for your audience. {short_bio}"
         )[:550]
 
     return (
-        f"Thanks for sharing these practical insights on {topic}. "
-        f"Focusing on consistent fundamentals and real user experience makes a measurable difference here — "
-        f"appreciate the clear breakdown."
+        f"Great breakdown on {topic}. Applying structured execution and measuring real outcomes "
+        f"consistently makes a strong impact — thanks for sharing these practical takeaways."
     )[:450]
 
 
@@ -169,9 +229,22 @@ def _field_descriptor(field: Dict[str, Any]) -> str:
     return " ".join(parts).lower()
 
 
-def _match_select_option(options: List[Dict[str, str]], target_text: str, keywords: List[str]) -> Optional[str]:
+def _match_select_option(options: List[Dict[str, str]], target_text: str, keywords: List[str], desc: str = "") -> Optional[str]:
     if not options:
         return None
+    if any(k in desc for k in ("year", "birth_year", "dob_year")):
+        for opt in options:
+            if "1995" in str(opt.get("value")) or "1995" in str(opt.get("text")):
+                return str(opt["value"])
+    if any(k in desc for k in ("month", "birth_month")):
+        for opt in options:
+            if str(opt.get("value")) in ("5", "05", "May"):
+                return str(opt["value"])
+    if any(k in desc for k in ("day", "birth_day")):
+        for opt in options:
+            if str(opt.get("value")) in ("15",):
+                return str(opt["value"])
+
     probes = [target_text.lower()] + [k.lower() for k in keywords if k]
     for opt in options:
         val = str(opt.get("value") or "").strip()
@@ -180,7 +253,6 @@ def _match_select_option(options: List[Dict[str, str]], target_text: str, keywor
             continue
         if any(p and (p in lbl or lbl in p) for p in probes):
             return val
-    # Fallback to first valid non-placeholder option
     for opt in options:
         val = str(opt.get("value") or "").strip()
         lbl = str(opt.get("text") or "").strip().lower()
@@ -189,30 +261,69 @@ def _match_select_option(options: List[Dict[str, str]], target_text: str, keywor
     return None
 
 
+def _pick_cta_element(
+    buttons: List[Dict[str, Any]],
+    links: List[Dict[str, Any]],
+    keywords: tuple[str, ...],
+    clicked_sigs: Set[str],
+) -> Optional[Dict[str, str]]:
+    """Find the best unclicked button or link matching `keywords` while avoiding OAuth traps."""
+    for kw in keywords:
+        for b in buttons:
+            txt = str(b.get("text") or "").strip()
+            low = txt.lower()
+            sel = str(b.get("selector") or "").strip()
+            sig = f"btn:{low[:40]}"
+            if not sel or not low or sig in clicked_sigs:
+                continue
+            if any(oa in low for oa in OAUTH_SKIP_TOKENS):
+                continue
+            if any(bad in low for bad in ("cancel", "close", "cookie", "reject", "log out", "logout", "delete")):
+                continue
+            if kw in low:
+                return {"kind": "button", "selector": sel, "sig": sig, "label": txt, "href": ""}
+
+        for lnk in links:
+            txt = str(lnk.get("text") or "").strip()
+            href = str(lnk.get("href") or "").strip()
+            combo = f"{txt} {href}".lower()
+            sel = str(lnk.get("selector") or "").strip()
+            sig = f"lnk:{href[:80]}"
+            if not (sel or href) or sig in clicked_sigs:
+                continue
+            if any(oa in combo for oa in OAUTH_SKIP_TOKENS):
+                continue
+            if any(bad in combo for bad in ("logout", "log-out", "privacy", "terms", "cookie", "javascript:")):
+                continue
+            if kw in combo:
+                return {"kind": "link", "selector": sel, "sig": sig, "label": txt or href, "href": href}
+    return None
+
+
 def plan_form_actions(
     dom_snapshot: Dict[str, Any],
     project_kit: Dict[str, Any],
     submission_type: str,
     already_registered: bool = False,
+    clicked_signatures: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Given a live DOM snapshot (`fields`, `buttons`, `links`, `page_title`, `h1`),
-    return an ordered execution plan:
-      - `mode`: 'FILL_AND_SUBMIT' | 'CLICK_LINK' | 'NEEDS_USER_FILE' | 'NO_ACTION'
-      - `fills`: list of {selector, action: 'fill'|'select'|'check', value, field_purpose}
-      - `submit_selector`: button/input selector to submit form
-      - `nav_selector` / `nav_href`: link to click when navigating to signup/submit form
+    Plan the next autonomous browser action from live DOM controls:
+      - `FILL_AND_SUBMIT`: fill inputs/textareas/contenteditable/selects and click submit/next
+      - `CLICK_ELEMENT`: click a button ("Sign up with email", "Skip", "Create account") or nav link
+      - `NEEDS_USER_FILE`: file upload required with no local asset path configured
+      - `NO_ACTION`: no actionable backlink submission controls remain
     """
+    clicked_sigs = clicked_signatures or set()
     fields: List[Dict[str, Any]] = dom_snapshot.get("fields") or []
     buttons: List[Dict[str, Any]] = dom_snapshot.get("buttons") or []
     links: List[Dict[str, Any]] = dom_snapshot.get("links") or []
     page_title = str(dom_snapshot.get("page_title") or "")
     page_h1 = str(dom_snapshot.get("h1") or "")
 
-    fills: List[Dict[str, Any]] = []
-    requires_manual_file = False
-
     brand = str(project_kit.get("brand_name") or "Brand")
+    first_name = brand.split()[0][:24] if brand.split() else "Alex"
+    last_name = (brand.split()[1][:24] if len(brand.split()) > 1 else "Marketing")
     proj_url = str(project_kit.get("project_url") or "")
     email = str(project_kit.get("contact_email") or "")
     username = str(project_kit.get("username") or "brand_official")
@@ -222,9 +333,37 @@ def plan_form_actions(
     category = str(project_kit.get("category") or "Business")
     keywords = list(project_kit.get("anchor_keywords") or [])
     phone = str(project_kit.get("phone") or "")
-    address = str(project_kit.get("address") or "")
+    address = str(project_kit.get("address") or "Main Road")
     city = str(project_kit.get("city") or "")
-    country = str(project_kit.get("country") or "")
+    country = str(project_kit.get("country") or "India")
+
+    # Pre-check if there is at least one non-search text/email/password/url/textarea/contenteditable input
+    has_primary_text_input = False
+    for f in fields:
+        tag = str(f.get("tag") or "input").lower()
+        ftype = str(f.get("type") or "text").lower()
+        desc = _field_descriptor(f)
+        if "search" in desc or "query" in desc or ftype in ("search", "hidden", "submit", "button", "checkbox", "radio", "file"):
+            continue
+        if tag in ("input", "textarea", "contenteditable"):
+            has_primary_text_input = True
+            break
+
+    # Priority 1: If no text inputs are visible yet, look for "Sign up with email" / "Continue with email" modal button
+    if not has_primary_text_input:
+        email_cta = _pick_cta_element(buttons, links, EMAIL_EXPAND_CTAS, clicked_sigs)
+        if email_cta:
+            return {
+                "mode": "CLICK_ELEMENT",
+                "fills": [],
+                "target": email_cta,
+                "nav_selector": email_cta["selector"],
+                "nav_href": email_cta["href"],
+            }
+
+    fills: List[Dict[str, Any]] = []
+    pending_selects: List[Dict[str, Any]] = []
+    requires_manual_file = False
 
     for f in fields:
         selector = str(f.get("selector") or "").strip()
@@ -234,10 +373,12 @@ def plan_form_actions(
         ftype = str(f.get("type") or "text").lower()
         desc = _field_descriptor(f)
 
-        # NEVER touch anything resembling a CAPTCHA, honeypot, or anti-bot input
+        # NEVER touch CAPTCHA, Turnstile, or honeypot fields
         if any(bad in desc for bad in ("captcha", "turnstile", "honeypot", "hp_", "bot_check", "g-recaptcha", "h-captcha")):
             continue
-        if ftype in ("hidden", "submit", "button", "reset", "image"):
+        if ftype in ("hidden", "submit", "button", "reset", "image", "search"):
+            continue
+        if any(srch in desc for srch in ("search", "site-search", "filter_query", "coupon", "promo", "newsletter")):
             continue
 
         if ftype == "file":
@@ -249,14 +390,17 @@ def plan_form_actions(
             continue
 
         if ftype == "checkbox":
-            if any(k in desc for k in ("terms", "agree", "accept", "policy", "privacy", "guidelines", "rules")):
+            if any(k in desc for k in ("terms", "agree", "accept", "policy", "privacy", "guidelines", "rules", "age", "18")):
                 fills.append({"selector": selector, "action": "check", "value": "true", "purpose": "accept_terms"})
             continue
 
         if tag == "select":
-            chosen = _match_select_option(f.get("options") or [], category, keywords)
+            # Never touch language/locale/sort dropdowns!
+            if any(ig in desc for ig in IGNORED_SELECT_TOKENS):
+                continue
+            chosen = _match_select_option(f.get("options") or [], category, keywords, desc=desc)
             if chosen:
-                fills.append({"selector": selector, "action": "select", "value": chosen, "purpose": "category"})
+                pending_selects.append({"selector": selector, "action": "select", "value": chosen, "purpose": "category"})
             continue
 
         if ftype == "password" or "password" in desc or "passwd" in desc:
@@ -268,13 +412,21 @@ def plan_form_actions(
                 fills.append({"selector": selector, "action": "fill", "value": email, "purpose": "email"})
             continue
 
-        if ftype == "url" or any(k in desc for k in ("website", "homepage", "site_url", "web_url", "your_url", "blog_url", "company_url", "link_url", "url")):
-            if "search" not in desc and proj_url:
+        if ftype == "url" or any(k in desc for k in ("website", "homepage", "site_url", "web_url", "your_url", "blog_url", "company_url", "link_url", "external_url", "portfolio", "url")):
+            if proj_url:
                 fills.append({"selector": selector, "action": "fill", "value": proj_url, "purpose": "project_url"})
             continue
 
-        if any(k in desc for k in ("username", "user_login", "screen_name", "handle", "nick")):
+        if any(k in desc for k in ("username", "user_login", "screen_name", "handle", "nick", "slug", "custom_url")):
             fills.append({"selector": selector, "action": "fill", "value": username, "purpose": "username"})
+            continue
+
+        if "first_name" in desc or "firstname" in desc or "given-name" in desc:
+            fills.append({"selector": selector, "action": "fill", "value": first_name, "purpose": "first_name"})
+            continue
+
+        if "last_name" in desc or "lastname" in desc or "family-name" in desc:
+            fills.append({"selector": selector, "action": "fill", "value": last_name, "purpose": "last_name"})
             continue
 
         if ftype == "tel" or any(k in desc for k in ("phone", "mobile", "telephone")):
@@ -287,7 +439,7 @@ def plan_form_actions(
                 fills.append({"selector": selector, "action": "fill", "value": address, "purpose": "address"})
             continue
 
-        if "city" in desc or "locality" in desc:
+        if "city" in desc or "locality" in desc or "location" in desc:
             if city:
                 fills.append({"selector": selector, "action": "fill", "value": city, "purpose": "city"})
             continue
@@ -297,19 +449,25 @@ def plan_form_actions(
                 fills.append({"selector": selector, "action": "fill", "value": country, "purpose": "country"})
             continue
 
+        if "age" in desc or "birth" in desc or ftype == "date":
+            val = "1995-05-15" if ftype == "date" else "29"
+            fills.append({"selector": selector, "action": "fill", "value": val, "purpose": "age"})
+            continue
+
         if any(k in desc for k in ("tag", "keyword", "topic")):
             if keywords:
                 fills.append({"selector": selector, "action": "fill", "value": ", ".join(keywords[:5]), "purpose": "keywords"})
             continue
 
-        if tag == "textarea" or any(k in desc for k in ("comment", "reply", "answer", "bio", "about", "description", "summary", "message", "body", "content", "pitch")):
+        if tag in ("textarea", "contenteditable") or any(k in desc for k in ("comment", "reply", "answer", "bio", "about", "description", "summary", "message", "body", "content", "pitch")):
+            act_kind = "fill_rich" if tag == "contenteditable" else "fill"
             if any(k in desc for k in ("comment", "reply", "answer")) or submission_type in ("Blog Commenting", "Forum Participation", "Question Answers (Q&A)"):
                 val = generate_contextual_response(project_kit, page_title, page_h1, submission_type)
-                fills.append({"selector": selector, "action": "fill", "value": val, "purpose": "contextual_reply"})
+                fills.append({"selector": selector, "action": act_kind, "value": val, "purpose": "contextual_reply"})
             elif any(k in desc for k in ("short", "bio", "tagline", "summary", "excerpt")):
-                fills.append({"selector": selector, "action": "fill", "value": short_bio, "purpose": "short_bio"})
+                fills.append({"selector": selector, "action": act_kind, "value": f"{short_bio} {proj_url}".strip()[:160], "purpose": "short_bio"})
             else:
-                fills.append({"selector": selector, "action": "fill", "value": long_desc, "purpose": "description"})
+                fills.append({"selector": selector, "action": act_kind, "value": f"{long_desc}\nWebsite: {proj_url}".strip()[:580], "purpose": "description"})
             continue
 
         if any(k in desc for k in ("title", "headline", "subject", "listing_name")):
@@ -317,57 +475,130 @@ def plan_form_actions(
             fills.append({"selector": selector, "action": "fill", "value": headline[:75], "purpose": "title"})
             continue
 
-        if any(k in desc for k in ("company", "business", "brand", "organization", "author", "full_name", "fullname", "your_name", "name")):
-            if "search" not in desc:
-                fills.append({"selector": selector, "action": "fill", "value": brand, "purpose": "brand_name"})
+        if any(k in desc for k in ("company", "business", "brand", "organization", "author", "full_name", "fullname", "your_name", "display_name", "name")):
+            fills.append({"selector": selector, "action": "fill", "value": brand, "purpose": "brand_name"})
             continue
 
-    if requires_manual_file and not fills:
+    # Only attach `<select>` fills when accompanied by real text/email/url/password inputs!
+    meaningful_purposes = {item["purpose"] for item in fills} - {"accept_terms"}
+    if meaningful_purposes and pending_selects:
+        fills.extend(pending_selects)
+
+    if requires_manual_file and not meaningful_purposes:
         return {
             "mode": "NEEDS_USER_FILE",
             "fills": [],
             "submit_selector": None,
-            "reason": "File upload input detected — select your image/PDF file in the open Chrome window",
+            "reason": "Media upload required (configure an image/PDF file path or upload manually)",
         }
 
-    # Find matching submit button when we have meaningful form fields to fill
-    meaningful_purposes = {item["purpose"] for item in fills} - {"accept_terms"}
     if meaningful_purposes:
         submit_sel = None
         preferred_btn_words = (
-            "submit", "register", "sign up", "create account", "post", "publish",
-            "save", "continue", "add listing", "add url", "join", "send",
+            "submit", "create account", "sign up", "register", "continue", "next",
+            "post", "publish", "save", "update", "add listing", "add url", "add link",
+            "join", "send", "complete", "done", "get started",
         )
-        for b in buttons:
-            btxt = str(b.get("text") or "").lower().strip()
-            bsel = str(b.get("selector") or "").strip()
-            if not bsel or any(skip in btxt for skip in ("cancel", "reset", "search", "delete", "logout", "log out")):
-                continue
-            if any(w in btxt for w in preferred_btn_words) or str(b.get("type") or "").lower() == "submit":
-                submit_sel = bsel
+        for w in preferred_btn_words:
+            for b in buttons:
+                btxt = str(b.get("text") or "").lower().strip()
+                bsel = str(b.get("selector") or "").strip()
+                if not bsel:
+                    continue
+                if any(oa in btxt for oa in OAUTH_SKIP_TOKENS):
+                    continue
+                if any(skip in btxt for skip in ("cancel", "reset", "search", "delete", "logout", "log out", "back")):
+                    continue
+                if w in btxt:
+                    submit_sel = bsel
+                    break
+            if submit_sel:
                 break
+
+        if not submit_sel:
+            for b in buttons:
+                btxt = str(b.get("text") or "").lower().strip()
+                if str(b.get("type") or "").lower() == "submit" and not any(oa in btxt for oa in OAUTH_SKIP_TOKENS):
+                    submit_sel = str(b.get("selector") or "").strip()
+                    break
+
         return {
             "mode": "FILL_AND_SUBMIT",
             "fills": fills,
             "submit_selector": submit_sel,
+            "press_enter_fallback": submit_sel is None,
             "requires_manual_file": requires_manual_file,
         }
 
-    # Otherwise look for navigation link to reach Signup / Submit / Profile Settings page
-    target_keywords = PROFILE_SETTINGS_KEYWORDS if already_registered else (
-        NAV_CTA_KEYWORDS_BY_TYPE.get(submission_type)
-        or ("submit", "sign up", "register", "create account", "add listing", "write for us")
-    )
-    for lnk in links:
-        ltxt = (str(lnk.get("text") or "") + " " + str(lnk.get("href") or "")).lower()
-        lsel = str(lnk.get("selector") or "").strip()
-        lhref = str(lnk.get("href") or "").strip()
-        if any(kw in ltxt for kw in target_keywords):
+    # Priority 3: Post-signup profile navigation OR onboarding survey "Skip"
+    if already_registered:
+        prof_cta = _pick_cta_element(buttons, links, PROFILE_BIO_NAV_CTAS, clicked_sigs)
+        if prof_cta:
             return {
-                "mode": "CLICK_LINK",
+                "mode": "CLICK_ELEMENT",
                 "fills": [],
-                "nav_selector": lsel,
-                "nav_href": lhref,
+                "target": prof_cta,
+                "nav_selector": prof_cta["selector"],
+                "nav_href": prof_cta["href"],
             }
+        skip_cta = _pick_cta_element(buttons, links, SURVEY_SKIP_CTAS, clicked_sigs)
+        if skip_cta:
+            return {
+                "mode": "CLICK_ELEMENT",
+                "fills": [],
+                "target": skip_cta,
+                "nav_selector": skip_cta["selector"],
+                "nav_href": skip_cta["href"],
+            }
+
+    # Priority 4: Initial landing page CTA button or link ("Sign up", "Submit site", "Create your blog", etc.)
+    target_keywords = NAV_CTA_KEYWORDS_BY_TYPE.get(submission_type) or (
+        "submit site", "submit url", "add listing", "write for us", "sign up", "register", "create account", "get started", "join",
+    )
+    cta = _pick_cta_element(buttons, links, target_keywords, clicked_sigs)
+    if cta:
+        # Preserve backwards-compatible `CLICK_LINK` mode name when target is a link
+        return {
+            "mode": "CLICK_LINK" if cta["kind"] == "link" else "CLICK_ELEMENT",
+            "fills": [],
+            "target": cta,
+            "nav_selector": cta["selector"],
+            "nav_href": cta["href"],
+        }
+
+    # Priority 5: Optional Gemini LLM fallback when custom UI labels are non-standard
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if api_key and (buttons or links):
+        try:
+            compact_btns = [{"sel": b["selector"], "txt": b["text"]} for b in buttons[:25] if b.get("text")]
+            compact_lnks = [{"sel": l["selector"], "txt": l["text"], "href": l["href"]} for l in links[:30] if l.get("text")]
+            prompt = (
+                f"Goal: Create a '{submission_type}' backlink for {proj_url} on '{page_title}'. "
+                f"Pick ONE element selector to click next to reach signup, profile bio, or URL submission "
+                f"(never pick Google/Apple/Facebook OAuth, never pick already-clicked {list(clicked_sigs)[:10]}). "
+                f"Buttons: {json.dumps(compact_btns)} Links: {json.dumps(compact_lnks)}. "
+                f"Reply ONLY with JSON: {{\"selector\": \"...\", \"href\": \"...\"}} or {{\"selector\": \"\"}}"
+            )
+            resp = httpx.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}",
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=6.0,
+            )
+            if resp.status_code == 200:
+                txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                s_idx, e_idx = txt.find("{"), txt.rfind("}")
+                if s_idx != -1 and e_idx != -1:
+                    parsed = json.loads(txt[s_idx : e_idx + 1])
+                    chosen_sel = str(parsed.get("selector") or "").strip()
+                    if chosen_sel and f"llm:{chosen_sel}" not in clicked_sigs:
+                        return {
+                            "mode": "CLICK_ELEMENT",
+                            "fills": [],
+                            "target": {"kind": "button", "selector": chosen_sel, "sig": f"llm:{chosen_sel}", "label": "AI-selected CTA", "href": str(parsed.get("href") or "")},
+                            "nav_selector": chosen_sel,
+                            "nav_href": str(parsed.get("href") or ""),
+                        }
+        except Exception as exc:
+            logger.debug(f"Gemini DOM selector fallback skipped: {exc}")
 
     return {"mode": "NO_ACTION", "fills": []}

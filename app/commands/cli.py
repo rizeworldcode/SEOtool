@@ -941,11 +941,12 @@ def agent_run(
     campaign: str = typer.Option("latest", "--campaign", "-c", help="Campaign ID from Web Dashboard (defaults to 'latest' active campaign)"),
     server: str = typer.Option("https://rizemetricstool.com", "--server", "-s", help="Dashboard server base URL (e.g. https://rizemetricstool.com or http://127.0.0.1:8501)"),
     headless: bool = typer.Option(False, "--headless", help="Run Chromium in headless mode (default opens visible Chrome)"),
-    skip_gated: bool = typer.Option(False, "--skip-gated", help="Auto-defer CAPTCHA/OTP gated URLs to NEEDS_USER_ACTION without pausing"),
+    interactive: bool = typer.Option(False, "--interactive", help="Wait for terminal Enter on CAPTCHA/OTP gates (default is fully autonomous non-blocking queue)"),
+    skip_gated: bool = typer.Option(True, "--skip-gated/--wait-gated", help="Auto-advance past CAPTCHA/OTP gated sites after 16s window"),
     confirm_before_submit: bool = typer.Option(False, "--confirm-before-submit", help="Pause for user confirmation before clicking final Submit"),
 ):
     """
-    Launch the Local Desktop Visible-Chrome Agent to execute queued backlink submissions one by one.
+    Launch the Fully Automated Visible-Chrome Agent to execute queued backlink submissions end-to-end.
     """
     from app.agent.runner import run_local_browser_agent
     run_local_browser_agent(
@@ -953,6 +954,7 @@ def agent_run(
         server_url=server,
         headless=headless,
         skip_gated=skip_gated,
+        interactive=interactive,
         confirm_before_submit=confirm_before_submit,
     )
 

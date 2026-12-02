@@ -867,7 +867,26 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
     # 5. Anti-bot / CAPTCHA gate guard & DOM planner verification
     assert detect_human_verification_gate('<div class="cf-turnstile"></div>', "https://ex.com", "Register")["gated"] is True
     assert detect_human_verification_gate('<div class="g-recaptcha"></div>', "https://ex.com", "Sign Up")["gated"] is True
+    assert detect_human_verification_gate('<script src="https://www.google.com/recaptcha/api.js?render=xyz"></script>', "https://ex.com", "Sign Up")["gated"] is False
     assert detect_human_verification_gate("<html><body><form></form></body></html>", "https://ex.com", "Submit URL")["gated"] is False
+
+    # OAuth modal with "Continue with Google" vs "Sign up with email" button -> clicks email button
+    oauth_plan = plan_form_actions(
+        {
+            "page_title": "Join Platform",
+            "h1": "Create Account",
+            "fields": [{"selector": "#lang_sel", "tag": "select", "type": "select", "name": "hl", "label": "Language", "options": [{"value": "af", "text": "Afrikaans"}]}],
+            "buttons": [
+                {"selector": "#btn_google", "type": "button", "text": "Continue with Google"},
+                {"selector": "#btn_email", "type": "button", "text": "Sign up with email"},
+            ],
+            "links": [],
+        },
+        project_kit=kit,
+        submission_type="Profile Creation",
+    )
+    assert oauth_plan["mode"] == "CLICK_ELEMENT"
+    assert oauth_plan["nav_selector"] == "#btn_email"
 
     plan = plan_form_actions(
         {

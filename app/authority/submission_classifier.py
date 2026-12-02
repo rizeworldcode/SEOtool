@@ -64,6 +64,9 @@ KNOWN_PLATFORM_REGISTRY: Dict[str, Tuple[str, List[str], str, str, str]] = {
     "behance.net": ("Pinterest / Behance", ["Profile Creation", "Image Submission"], "Nofollow", "/signup", "Behance creative portfolio & image showcase"),
     # Web 2.0 Blogs
     "blogspot.com": ("Web 2.0 Blogs", ["Blog Commenting"], "Dofollow / Mixed", "/", "Blogger Web 2.0 blogging property"),
+    "blogger.com": ("Web 2.0 Blogs", ["Profile Creation"], "Nofollow / Mixed", "/", "Blogger Web 2.0 platform"),
+    "click4r.com": ("Web 2.0 Blogs", ["Article Submission", "Profile Creation"], "Dofollow / Mixed", "/users/register", "Click4r Web 2.0 blogging & article platform"),
+    "sutori.com": ("Web 2.0 Blogs", ["Infographic Submission", "Profile Creation"], "Nofollow", "/en/signup", "Sutori interactive story & Web 2.0 platform"),
     "wordpress.com": ("Web 2.0 Blogs", ["Blog Commenting", "Profile Creation"], "Nofollow / Mixed", "/start", "WordPress.com Web 2.0 blog builder"),
     "medium.com": ("Web 2.0 Blogs", ["Article Submission", "Profile Creation"], "Nofollow", "/new-story", "Medium Web 2.0 publishing platform"),
     "tumblr.com": ("Web 2.0 Blogs", ["Social Bookmarking", "Image Submission"], "Dofollow / Nofollow", "/register", "Tumblr Web 2.0 microblogging network"),
@@ -91,8 +94,11 @@ KNOWN_PLATFORM_REGISTRY: Dict[str, Tuple[str, List[str], str, str, str]] = {
     "unsplash.com": ("Image Submission", ["Profile Creation"], "Nofollow", "/join", "Unsplash photography contribution & author bio"),
     "deviantart.com": ("Image Submission", ["Profile Creation"], "Nofollow", "/join", "DeviantArt artwork submission & creator profile"),
     "postimg.cc": ("Image Submission", [], "Nofollow", "/", "Postimages free image upload"),
+    "gifyu.com": ("Image Submission", ["Profile Creation"], "Dofollow / Nofollow", "/signup", "Gifyu image hosting & creator profile"),
     # PDF / Doc Submission
     "slideshare.net": ("PDF / Doc Submission", ["Infographic Submission", "Profile Creation"], "Nofollow", "/upload", "SlideShare presentation, PDF & infographic hosting"),
+    "edocr.com": ("PDF / Doc Submission", ["Profile Creation"], "Dofollow / Nofollow", "/account/register", "edocr PDF & document publishing platform"),
+    "hightail.com": ("PDF / Doc Submission", ["Profile Creation"], "Nofollow", "/", "Hightail document & creative file sharing"),
     "issuu.com": ("PDF / Doc Submission", ["Profile Creation"], "Nofollow", "/signup", "Issuu digital magazine & PDF publisher"),
     "scribd.com": ("PDF / Doc Submission", ["Profile Creation"], "Nofollow", "/upload-document", "Scribd PDF & document sharing repository"),
     "calameo.com": ("PDF / Doc Submission", ["Profile Creation"], "Nofollow", "/account/create", "Calaméo interactive PDF publication platform"),
@@ -142,6 +148,9 @@ KNOWN_PLATFORM_REGISTRY: Dict[str, Tuple[str, List[str], str, str, str]] = {
     "slashdot.org": ("Social Bookmarking", ["Forum Participation"], "Nofollow", "/submission", "Slashdot tech news & story submission"),
     "pearltrees.com": ("Social Bookmarking", ["Profile Creation"], "Dofollow / Nofollow", "/", "Pearltrees visual bookmarking & collections"),
     "wakelet.com": ("Social Bookmarking", ["Profile Creation"], "Nofollow", "/signup", "Wakelet curated bookmark collections"),
+    "flipboard.com": ("Social Bookmarking", ["Profile Creation", "Web 2.0 Blogs"], "Nofollow", "/signup", "Flipboard social magazine & link curation"),
+    "padlet.com": ("Social Bookmarking", ["Web 2.0 Blogs", "Image Submission"], "Nofollow", "/auth/signup", "Padlet collaborative bookmark & content board"),
+    "gab.com": ("Social Bookmarking", ["Profile Creation", "Forum Participation"], "Nofollow", "/auth/sign_up", "Gab social profile & link sharing"),
     # Infographic Submission
     "visual.ly": ("Infographic Submission", ["Image Submission", "Profile Creation"], "Nofollow", "/upload", "Visually infographic & data visualization showcase"),
     "infogram.com": ("Infographic Submission", ["Profile Creation"], "Nofollow", "/", "Infogram interactive infographic builder & share"),
@@ -153,9 +162,18 @@ KNOWN_PLATFORM_REGISTRY: Dict[str, Tuple[str, List[str], str, str, str]] = {
     "sooperarticles.com": ("Article Submission", [], "Nofollow", "/submit-articles.html", "SooperArticles article submission portal"),
     # Profile Creation
     "about.me": ("Profile Creation", [], "Nofollow", "/signup", "about.me personal bio & portfolio link page"),
+    "solo.to": ("Profile Creation", ["Social Bookmarking"], "Dofollow / Nofollow", "/register", "solo.to bio link & creator profile page"),
+    "carrd.co": ("Profile Creation", ["Web 2.0 Blogs"], "Dofollow / Nofollow", "/signup", "Carrd one-page profile & bio builder"),
+    "beacons.ai": ("Profile Creation", [], "Nofollow", "/i/signup", "Beacons creator bio link profile"),
+    "bio.link": ("Profile Creation", [], "Dofollow / Nofollow", "/signup", "Bio.link profile page"),
+    "bandlab.com": ("Profile Creation", ["Video Submission"], "Nofollow", "/sign-up", "BandLab creator profile & website bio links"),
+    "soundcloud.com": ("Profile Creation", [], "Nofollow", "/", "SoundCloud creator profile & bio links"),
+    "reverbnation.com": ("Profile Creation", [], "Nofollow", "/signup", "ReverbNation artist/brand profile"),
+    "producthunt.com": ("Profile Creation", ["Directory Submission"], "Nofollow / Mixed", "/", "Product Hunt maker profile & product launch directory"),
+    "f6s.com": ("Business Listing", ["Profile Creation"], "Nofollow", "/", "F6S company & founder profile directory"),
     "gravatar.com": ("Profile Creation", [], "Nofollow / Dofollow", "/", "Gravatar global profile & verified website links"),
     "linktr.ee": ("Profile Creation", ["Social Bookmarking"], "Nofollow", "/register", "Linktree bio link profile page"),
-    "hubpages.com": ("Article Submission", ["Profile Creation", "Web 2.0 Blogs"], "Nofollow", "/user/new/", "HubPages user article publishing & author bio"),
+    "hubpages.com": ("Article Submission", ["Profile Creation", "Web 2.0 Blogs"], "Nofollow", "/", "HubPages user article publishing & author bio"),
     "wattpad.com": ("Profile Creation", ["Web 2.0 Blogs"], "Nofollow", "/signup", "Wattpad creator profile & bio links"),
     "goodreads.com": ("Profile Creation", ["Forum Participation"], "Nofollow", "/user/sign_up", "Goodreads member profile & reading groups"),
     "github.com": ("Profile Creation", ["PDF / Doc Submission"], "Nofollow", "/signup", "GitHub developer profile, README & repository links"),
@@ -288,7 +306,12 @@ CMS_FINGERPRINTS: Tuple[Tuple[str, str, float, str], ...] = (
 
 def _lookup_known_platform(site_boundary: str, target_url: str) -> Optional[Dict[str, Any]]:
     """Return high-confidence platform classification when domain is in KNOWN_PLATFORM_REGISTRY."""
-    sb = (site_boundary or "").lower().strip(".")
+    raw_host = (urlsplit(target_url).hostname or "").lower().strip(".")
+    if raw_host.startswith("www.") and len(raw_host) > 4:
+        raw_host = raw_host[4:]
+    sb = (site_boundary or raw_host or "").lower().strip(".")
+    if raw_host in KNOWN_PLATFORM_REGISTRY:
+        sb = raw_host
     if sb.startswith("pinterest.") and sb not in KNOWN_PLATFORM_REGISTRY:
         sb = "pinterest.com"
     if sb.startswith("blogspot.") or sb.endswith(".blogspot.com"):
