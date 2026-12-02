@@ -14,6 +14,7 @@ Executes Option 1 workflow:
 
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 import time
@@ -485,8 +486,9 @@ def run_local_browser_agent(
     )
 
     try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
+        pw_sync_mod = importlib.import_module("playwright.sync_api")
+        sync_playwright = getattr(pw_sync_mod, "sync_playwright")
+    except (ImportError, AttributeError):
         console.print(
             "[yellow]Playwright is not installed yet in .venv. Install full automated Chrome control anytime with:[/yellow]\n"
             "  [bold cyan]./.venv/bin/pip install -r requirements-agent.txt && ./.venv/bin/python -m playwright install chromium[/bold cyan]\n"
@@ -495,14 +497,46 @@ def run_local_browser_agent(
         _run_assisted_system_browser_loop(api, campaign_id, worker_id=worker_id)
         return
 
+    chrome_candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    detected_chrome_bin = next((p for p in chrome_candidates if os.path.exists(p)), None)
+
     os.makedirs(profile_dir, exist_ok=True)
     with sync_playwright() as pw:
-        context = pw.chromium.launch_persistent_context(
-            user_data_dir=profile_dir,
-            headless=headless,
-            viewport={"width": 1320, "height": 860},
-            args=["--disable-blink-features=AutomationControlled"],
-        )
+        launch_kwargs: Dict[str, Any] = {
+            "user_data_dir": profile_dir,
+            "headless": headless,
+            "viewport": {"width": 1320, "height": 860},
+            "args": ["--disable-blink-features=AutomationControlled"],
+        }
+        context = None
+        if detected_chrome_bin:
+            try:
+                context = pw.chromium.launch_persistent_context(
+                    executable_path=detected_chrome_bin,
+                    **launch_kwargs,
+                )
+            except Exception:
+                context = None
+        if context is None:
+            try:
+                context = pw.chromium.launch_persistent_context(**launch_kwargs)
+            except Exception as launch_err:
+                console.print(
+                    f"[yellow]Playwright browser binary not downloaded yet ({launch_err}).[/yellow]\n"
+                    "Run once: [bold cyan]./.venv/bin/python -m playwright install chromium[/bold cyan]\n"
+                    "[green]Switching to Assisted Desktop Browser Mode...[/green]"
+                )
+                _run_assisted_system_browser_loop(api, campaign_id, worker_id=worker_id)
+                return
+
         page = context.pages[0] if context.pages else context.new_page()
         try:
             while True:
