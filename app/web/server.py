@@ -4443,16 +4443,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <input type="text" id="agentBrandName" placeholder="e.g. RizeWorld Digital" />
             </div>
             <div class="agent-field">
-              <label>Campaign Signup Email</label>
-              <input type="email" id="agentContactEmail" placeholder="seo-campaigns@yourdomain.com" />
+              <label>Login &amp; Signup Email ID</label>
+              <input type="email" id="agentContactEmail" placeholder="your-campaign-email@gmail.com" />
             </div>
             <div class="agent-field">
               <label>Username / Handle</label>
               <input type="text" id="agentUsername" placeholder="rizeworld_official" />
             </div>
             <div class="agent-field">
-              <label>Signup Password</label>
-              <input type="text" id="agentSignupPassword" placeholder="Auto-generated strong password" />
+              <label>Login &amp; Signup Password</label>
+              <input type="text" id="agentSignupPassword" placeholder="Enter your password (used for all logins &amp; signups)" />
             </div>
             <div class="agent-field">
               <label>Primary Category / Niche</label>
@@ -6076,10 +6076,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const kit = data.project_kit || {};
         if (urlEl && kit.project_url) urlEl.value = kit.project_url;
         const setVal = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined && v !== null) el.value = v; };
+        const setIfEmpty = (id, v) => { const el = document.getElementById(id); if (el && !el.value.trim() && v) el.value = v; };
         setVal('agentBrandName', kit.brand_name || '');
-        setVal('agentContactEmail', kit.contact_email || '');
+        setIfEmpty('agentContactEmail', kit.contact_email || '');
         setVal('agentUsername', kit.username || '');
-        setVal('agentSignupPassword', kit.signup_password || '');
+        setIfEmpty('agentSignupPassword', kit.signup_password || '');
         setVal('agentCategory', kit.category || '');
         setVal('agentKeywords', Array.isArray(kit.anchor_keywords) ? kit.anchor_keywords.join(', ') : '');
         setVal('agentPhone', kit.phone || '');

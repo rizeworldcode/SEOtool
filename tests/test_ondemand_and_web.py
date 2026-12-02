@@ -981,9 +981,88 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
     assert code == 200
     assert reset_res["reset_count"] == 1
 
+    # 5b. Dedicated Login vs Signup Classification, Confirm Password, Form-Scoped Submit & Auth Switching
+    from app.agent.dom_planner import classify_auth_screen, is_logged_in_screen
+    from app.agent.runner import _apply_credential_overrides
+
+    override_kit = _apply_credential_overrides(kit, email_override="mylogin@gmail.com", password_override="CustomPwd@2026")
+    assert override_kit["contact_email"] == "mylogin@gmail.com"
+    assert override_kit["signup_password"] == "CustomPwd@2026"
+
+    login_dom = {
+        "page_title": "Log in to Your Account",
+        "h1": "Sign In",
+        "fields": [
+            {"selector": "#top_search", "form_idx": 0, "tag": "input", "type": "search", "name": "q"},
+            {"selector": "#login_email", "form_idx": 1, "tag": "input", "type": "email", "autocomplete": "email", "name": "email"},
+            {"selector": "#login_pwd", "form_idx": 1, "tag": "input", "type": "password", "autocomplete": "current-password", "name": "password"},
+        ],
+        "buttons": [
+            {"selector": "#nav_get_started", "form_idx": 0, "type": "button", "text": "Continue as Guest"},
+            {"selector": "#login_btn", "form_idx": 1, "type": "submit", "text": "Log In"},
+        ],
+        "links": [
+            {"selector": "#reg_lnk", "href": "/register", "text": "Create an account"},
+        ],
+    }
+    assert classify_auth_screen(login_dom, "https://example.com/login") == "LOGIN"
+    login_plan = plan_form_actions(login_dom, project_kit=override_kit, submission_type="Profile Creation", page_url="https://example.com/login")
+    assert login_plan["auth_screen"] == "LOGIN"
+    assert login_plan["submit_selector"] == "#login_btn"
+    login_vals = {f["selector"]: f["value"] for f in login_plan["fills"]}
+    assert login_vals["#login_email"] == "mylogin@gmail.com"
+    assert login_vals["#login_pwd"] == "CustomPwd@2026"
+
+    # Signup form with confirm password & custom role="checkbox"
+    signup_dom = {
+        "page_title": "Create Account - Join",
+        "h1": "Sign Up",
+        "fields": [
+            {"selector": "#su_email", "form_idx": 0, "tag": "input", "type": "email", "autocomplete": "email"},
+            {"selector": "#su_pwd1", "form_idx": 0, "tag": "input", "type": "password", "autocomplete": "new-password"},
+            {"selector": "#su_pwd2", "form_idx": 0, "tag": "input", "type": "password", "name": "passconf", "placeholder": "Confirm password"},
+            {"selector": "#su_terms", "form_idx": 0, "tag": "button", "role": "checkbox", "type": "checkbox", "label": "I agree to terms", "required": True},
+        ],
+        "buttons": [
+            {"selector": "#su_submit", "form_idx": 0, "type": "submit", "text": "Create Account"},
+        ],
+        "links": [
+            {"selector": "#to_login", "href": "/login", "text": "Already have an account? Log in"},
+        ],
+    }
+    assert classify_auth_screen(signup_dom, "https://example.com/register") == "SIGNUP"
+    su_plan = plan_form_actions(signup_dom, project_kit=override_kit, submission_type="Profile Creation", page_url="https://example.com/register")
+    su_vals = {f["selector"]: f["value"] for f in su_plan["fills"]}
+    assert su_vals["#su_email"] == "mylogin@gmail.com"
+    assert su_vals["#su_pwd1"] == "CustomPwd@2026"
+    assert su_vals["#su_pwd2"] == "CustomPwd@2026"
+    assert su_vals["#su_terms"] == "true"
+    assert su_plan["submit_selector"] == "#su_submit"
+
+    # Signup -> Login auto-switch directive
+    switch_login = plan_form_actions(signup_dom, project_kit=override_kit, submission_type="Profile Creation", force_auth_switch="TO_LOGIN")
+    assert switch_login["mode"] == "CLICK_ELEMENT"
+    assert switch_login["nav_selector"] == "#to_login"
+
+    # Login -> Signup auto-switch directive
+    switch_signup = plan_form_actions(login_dom, project_kit=override_kit, submission_type="Profile Creation", force_auth_switch="TO_SIGNUP")
+    assert switch_signup["mode"] == "CLICK_ELEMENT"
+    assert switch_signup["nav_selector"] == "#reg_lnk"
+
+    # Logged-in detection
+    logged_in_dom = {
+        "page_title": "Member Dashboard",
+        "h1": "Welcome",
+        "fields": [],
+        "buttons": [{"selector": "#logout_btn", "text": "Log Out"}],
+        "links": [{"selector": "#edit_prof", "href": "/settings/profile", "text": "Edit Profile"}],
+    }
+    assert is_logged_in_screen(logged_in_dom, "https://example.com/dashboard") is True
+
     # 6. CLI `agent --help` DB invariance
     sha_b = compute_db_sha256("./data/linkpilot.db")
     cli_res = runner.invoke(cli_app, ["agent", "--help"])
     assert cli_res.exit_code == 0
     assert "run" in cli_res.output
+    assert "test-auth" in cli_res.output
     assert compute_db_sha256("./data/linkpilot.db") == sha_b

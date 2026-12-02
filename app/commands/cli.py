@@ -940,6 +940,8 @@ def launch_web_dashboard(
 def agent_run(
     campaign: str = typer.Option("latest", "--campaign", "-c", help="Campaign ID from Web Dashboard (defaults to 'latest' active campaign)"),
     server: str = typer.Option("https://rizemetricstool.com", "--server", "-s", help="Dashboard server base URL (e.g. https://rizemetricstool.com or http://127.0.0.1:8501)"),
+    email: str = typer.Option("", "--email", "-e", help="Override Email ID for all Login & Signup forms"),
+    password: str = typer.Option("", "--password", "-p", help="Override Password for all Login & Signup forms"),
     headless: bool = typer.Option(False, "--headless", help="Run Chromium in headless mode (default opens visible Chrome)"),
     interactive: bool = typer.Option(False, "--interactive", help="Wait for terminal Enter on CAPTCHA/OTP gates (default is fully autonomous non-blocking queue)"),
     skip_gated: bool = typer.Option(True, "--skip-gated/--wait-gated", help="Auto-advance past CAPTCHA/OTP gated sites after 12s window"),
@@ -953,11 +955,36 @@ def agent_run(
     run_local_browser_agent(
         campaign_id=campaign,
         server_url=server,
+        email=email,
+        password=password,
         headless=headless,
         skip_gated=skip_gated,
         interactive=interactive,
         reset_unfinished=reset_unfinished,
         confirm_before_submit=confirm_before_submit,
+    )
+
+
+@agent_app.command("test-auth")
+def agent_test_auth(
+    url: str = typer.Option(..., "--url", "-u", help="Target website URL to test Login/Signup automation on"),
+    email: str = typer.Option(..., "--email", "-e", help="Your Email ID for Login & Signup"),
+    password: str = typer.Option(..., "--password", "-p", help="Your Password for Login & Signup"),
+    project_url: str = typer.Option("https://rizeworld.in/", "--project-url", help="Project website URL"),
+    brand: str = typer.Option("RizeWorld", "--brand", help="Brand name"),
+    headless: bool = typer.Option(False, "--headless", help="Run headless instead of visible Chrome"),
+):
+    """
+    Test & run the Login / Signup automation directly on any single URL in visible Chrome.
+    """
+    from app.agent.runner import run_test_auth_single_url
+    run_test_auth_single_url(
+        target_url=url,
+        email=email,
+        password=password,
+        project_url=project_url,
+        brand_name=brand,
+        headless=headless,
     )
 
 

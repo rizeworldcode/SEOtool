@@ -1,16 +1,18 @@
 """
-LinkPilot AI — Fully Autonomous Visible-Chrome Backlink Submission Agent Runner.
+LinkPilot AI — Fully Autonomous Visible-Chrome Auth & Backlink Submission Runner.
 app/agent/runner.py
 
-Key reliability features:
-  - Atomic `locator.fill()` for instant, exact Email, Password, URL, and ISO `<input type="date">`
-    (`1995-05-15`) entry without locale date mangling or dropped characters
-  - SPA hydration polling so async React/Vue forms (Flickr, Pinterest, Scoop.it, etc.) finish
-    rendering before inspection
-  - Stuck-form loop breaker + inline validation error reader (retries username collisions once,
-    never loops 7x on the same form, and never falsely marks stuck forms as SUBMITTED)
-  - Automatic popup/new-tab tracking + Chrome `--no-sandbox` warning bar removal
-  - Graceful `Ctrl+C` / window-close handling (restores unfinished task to PENDING with zero traceback)
+Supports rock-solid Signup & Login workflows across real websites:
+  - Extracts `form_idx`, `autocomplete`, `required`, and `[role="checkbox"]` so every
+    Signup / Login / Confirm-Password / Email / Terms control is mapped accurately
+  - Enforces user-supplied Email & Password (`--email` / `--password` or Campaign Kit)
+  - Bidirectional Signup <-> Login state machine:
+      * Already-registered email during Signup -> auto-switches to Log In with same credentials
+      * Account-not-found during Login -> auto-switches to Sign Up / Create Account
+      * Authenticated dashboard detected -> navigates straight to Edit Profile / Add Website
+      * Email verification prompt detected -> logs clean status for inbox click
+  - Atomic `locator.fill()`, SPA hydration polling, stuck-form loop breaker,
+    clean `--no-sandbox`-free Chrome launch, and non-blocking queue progression.
 """
 
 from __future__ import annotations
@@ -27,13 +29,37 @@ import httpx
 from rich.console import Console
 from rich.panel import Panel
 
-from app.agent.dom_planner import detect_human_verification_gate, plan_form_actions
+from app.agent.dom_planner import (
+    EMAIL_VERIFICATION_SENT_MARKERS,
+    LOGIN_TO_SIGNUP_ERROR_MARKERS,
+    SIGNUP_TO_LOGIN_ERROR_MARKERS,
+    detect_human_verification_gate,
+    is_logged_in_screen,
+    plan_form_actions,
+)
 from app.authority.submission_classifier import detect_submission_opportunity
 
 console = Console()
 
 DOM_EXTRACTION_JS = """
 () => {
+  const formsList = Array.from(document.querySelectorAll('form'));
+  function getFormIdx(el) {
+    const f = el.closest('form');
+    if (f) {
+      const idx = formsList.indexOf(f);
+      if (idx >= 0) return idx;
+    }
+    const fa = el.getAttribute('form');
+    if (fa) {
+      const targetForm = document.getElementById(fa);
+      if (targetForm) {
+        const idx = formsList.indexOf(targetForm);
+        if (idx >= 0) return idx;
+      }
+    }
+    return null;
+  }
   function cssPath(el, idx, prefix) {
     if (el.id && /^[a-zA-Z][a-zA-Z0-9_\\-:.]*$/.test(el.id)) {
       return '#' + CSS.escape(el.id);
@@ -72,11 +98,12 @@ DOM_EXTRACTION_JS = """
   });
 
   const fields = [];
-  document.querySelectorAll('input, textarea, select, [contenteditable="true"], [role="textbox"]').forEach((el, i) => {
+  document.querySelectorAll('input, textarea, select, [contenteditable="true"], [role="textbox"], [role="checkbox"]').forEach((el, i) => {
     if (el.id === 'lp-agent-hud' || el.closest('#lp-agent-hud')) return;
     if (!isVisible(el) || el.disabled || el.readOnly) return;
     const tagRaw = el.tagName.toLowerCase();
-    const isRich = el.getAttribute('contenteditable') === 'true' || (el.getAttribute('role') === 'textbox' && !['input', 'textarea'].includes(tagRaw));
+    const roleAttr = (el.getAttribute('role') || '').toLowerCase();
+    const isRich = el.getAttribute('contenteditable') === 'true' || (roleAttr === 'textbox' && !['input', 'textarea'].includes(tagRaw));
     const tag = isRich ? 'contenteditable' : tagRaw;
 
     let labelTxt = '';
@@ -106,12 +133,16 @@ DOM_EXTRACTION_JS = """
 
     fields.push({
       selector: cssPath(el, i, 'fld'),
+      form_idx: getFormIdx(el),
       tag: tag,
-      type: (el.getAttribute('type') || (tag === 'textarea' ? 'textarea' : 'text')).toLowerCase(),
+      role: roleAttr,
+      type: (el.getAttribute('type') || (roleAttr === 'checkbox' ? 'checkbox' : (tag === 'textarea' ? 'textarea' : 'text'))).toLowerCase(),
       name: el.getAttribute('name') || '',
       id: el.id || '',
       placeholder: el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || '',
       aria_label: el.getAttribute('aria-label') || '',
+      autocomplete: el.getAttribute('autocomplete') || '',
+      required: Boolean(el.required || el.getAttribute('aria-required') === 'true'),
       label: labelTxt.replace(/\\s+/g, ' ').trim().slice(0, 120),
       current_value: curVal.slice(0, 140),
       maxlength: Number.isFinite(maxLen) && maxLen > 0 ? maxLen : 0,
@@ -127,6 +158,7 @@ DOM_EXTRACTION_JS = """
     if (!txt || txt.length > 90) return;
     buttons.push({
       selector: cssPath(el, i, 'btn'),
+      form_idx: getFormIdx(el),
       type: (el.getAttribute('type') || 'button').toLowerCase(),
       text: txt
     });
@@ -151,19 +183,19 @@ DOM_EXTRACTION_JS = """
   document.querySelectorAll('[role="alert"], .error, .error-message, .invalid-feedback, .field-error, [data-test-id*="error"]').forEach(el => {
     if (!isVisible(el)) return;
     const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-    if (t && t.length >= 4 && t.length <= 140 && !validationErrors.includes(t)) {
+    if (t && t.length >= 4 && t.length <= 160 && !validationErrors.includes(t)) {
       validationErrors.push(t);
     }
   });
 
   const h1El = document.querySelector('h1');
-  const bodySample = (document.body ? (document.body.innerText || '') : '').replace(/\\s+/g, ' ').slice(0, 2600);
+  const bodySample = (document.body ? (document.body.innerText || '') : '').replace(/\\s+/g, ' ').slice(0, 2800);
   return {
     page_title: document.title || '',
     h1: h1El ? (h1El.innerText || '').trim().slice(0, 140) : '',
     visible_captcha_reason: visibleCaptchaReason,
     visible_text_sample: bodySample,
-    validation_errors: validationErrors.slice(0, 4),
+    validation_errors: validationErrors.slice(0, 5),
     fields: fields,
     buttons: buttons,
     links: links
@@ -241,11 +273,6 @@ def _highlight_element(page: Any, selector: str) -> None:
 
 
 def _fill_field_atomic(page: Any, selector: str, value: str, action_type: str = "fill") -> bool:
-    """
-    Atomically fill inputs, `<input type="date">` (`YYYY-MM-DD`), or `contenteditable` editors
-    using Playwright's native `fill()` + React/Vue event dispatch so values never get truncated
-    or locale-mangled (no `19/09/50515` date bugs!).
-    """
     _highlight_element(page, selector)
     loc = page.locator(selector).first
     try:
@@ -280,9 +307,11 @@ def _fill_field_atomic(page: Any, selector: str, value: str, action_type: str = 
 
 
 def _wait_for_spa_hydration(page: Any, max_wait_ms: int = 4200) -> Dict[str, Any]:
-    """Poll DOM briefly when a heavy SPA (Flickr, Scoop.it, Pinterest) renders controls asynchronously."""
     deadline = time.time() + (max_wait_ms / 1000.0)
-    last_snap: Dict[str, Any] = {"fields": [], "buttons": [], "links": [], "page_title": "", "h1": "", "validation_errors": []}
+    last_snap: Dict[str, Any] = {
+        "fields": [], "buttons": [], "links": [], "page_title": "",
+        "h1": "", "validation_errors": [], "visible_text_sample": "",
+    }
     while True:
         try:
             last_snap = page.evaluate(DOM_EXTRACTION_JS)
@@ -353,7 +382,6 @@ def _wait_or_prompt_on_gate(
     gate_wait_seconds: int = 12,
 ) -> str:
     reason = str(gate.get("reason") or "Verification required")
-    # External SSO login walls (e.g. accounts.google.com) shouldn't waste 12s unless interactive
     if gate.get("gate_type") == "SSO_LOGIN_WALL" and not interactive:
         return "defer"
 
@@ -426,7 +454,6 @@ def _navigate_resilient(page: Any, primary_url: str, fallback_url: str) -> bool:
 
 
 def _close_extra_tabs(context: Any, main_page: Any) -> Any:
-    """Keep Chrome clean on a single active tab between tasks."""
     pages = list(context.pages)
     if not pages:
         return context.new_page()
@@ -440,10 +467,19 @@ def _close_extra_tabs(context: Any, main_page: Any) -> Any:
     return keep
 
 
+def _safe_api_update(api: Optional[AgentApiClient], campaign_id: str, task_id: str, **kwargs: Any) -> None:
+    if api is None:
+        return
+    try:
+        api.update_task(campaign_id, task_id, **kwargs)
+    except Exception:
+        pass
+
+
 def _execute_single_task_playwright(
     context: Any,
     page: Any,
-    api: AgentApiClient,
+    api: Optional[AgentApiClient],
     campaign_id: str,
     task: Dict[str, Any],
     project_kit: Dict[str, Any],
@@ -455,7 +491,6 @@ def _execute_single_task_playwright(
     sub_type = str(task.get("submission_type") or "Profile Creation")
     action_url = str(task.get("action_url") or target_url)
 
-    # Refresh legacy action_url / type from latest platform registry
     if target_url:
         upgraded = detect_submission_opportunity(target_url, fetch_live=False)
         if upgraded.get("primary_type") and upgraded["primary_type"] != "Editorial / Outreach Only":
@@ -463,9 +498,8 @@ def _execute_single_task_playwright(
             action_url = str(upgraded.get("action_url") or target_url)
 
     if any(ro in target_url.lower() for ro in ("acrobat.adobe.com/id/", "drive.google.com/file/", "dropbox.com/s/")):
-        api.update_task(
-            campaign_id,
-            task_id,
+        _safe_api_update(
+            api, campaign_id, task_id,
             status="SKIPPED",
             notes="Read-only shared file viewer link (no public backlink submission)",
             log_line="Auto-skipped read-only viewer URL",
@@ -479,9 +513,8 @@ def _execute_single_task_playwright(
     )
 
     if not _navigate_resilient(page, action_url, target_url):
-        api.update_task(
-            campaign_id,
-            task_id,
+        _safe_api_update(
+            api, campaign_id, task_id,
             status="FAILED",
             notes=f"Site unreachable or timed out ({action_url})",
             log_line=f"Navigation timed out on {action_url}",
@@ -493,27 +526,46 @@ def _execute_single_task_playwright(
     submitted_form_attempts: Dict[str, int] = {}
     username_attempt = 0
     form_advanced_after_submit = False
+    authenticated_ok = False
     placed_project_url = False
     last_validation_err = ""
+    pending_auth_switch = ""
+    switched_auth_count = 0
 
-    for step_num in range(1, 8):
+    for step_num in range(1, 9):
         try:
             page.evaluate(COOKIE_DISMISS_JS)
         except Exception:
             pass
 
-        _update_browser_hud(page, task_label, f"Step {step_num}/7 ({sub_type}) — Reading page structure...")
+        _update_browser_hud(page, task_label, f"Step {step_num}/8 ({sub_type}) — Checking auth & forms...")
         snapshot = _wait_for_spa_hydration(page, max_wait_ms=3800 if step_num <= 2 else 2200)
         title_now = snapshot.get("page_title") or ""
         val_errors = snapshot.get("validation_errors") or []
+        vis_low = str(snapshot.get("visible_text_sample") or "").lower()
+        err_blob = (" ".join(val_errors) + " " + vis_low[:1200]).lower()
+
         if val_errors:
             last_validation_err = val_errors[0]
 
+        # Detect email verification link sent screen right after Signup submit!
+        if form_advanced_after_submit and any(tok in vis_low for tok in EMAIL_VERIFICATION_SENT_MARKERS) and not (snapshot.get("fields") or []):
+            email_used = project_kit.get("contact_email") or "campaign email"
+            _update_browser_hud(page, task_label, f"✓ Signed up! Verify link sent to {email_used}", color="#16a34a")
+            _safe_api_update(
+                api, campaign_id, task_id,
+                status="NEEDS_USER_ACTION",
+                submitted_backlink_url=page.url,
+                notes=f"Account created with {email_used} — verify inbox link, then re-run to auto-login & add backlink",
+                log_line=f"Signup succeeded; verification email sent to {email_used}",
+            )
+            console.print(f"[bold green]✓ SIGNED UP (Verify Inbox):[/bold green] Confirmation sent to {email_used}")
+            return _close_extra_tabs(context, page)
+
         gate = detect_human_verification_gate("", page.url, title_now, dom_snapshot=snapshot)
         if gate["gated"]:
-            api.update_task(
-                campaign_id,
-                task_id,
+            _safe_api_update(
+                api, campaign_id, task_id,
                 status="NEEDS_USER_ACTION",
                 submitted_backlink_url=page.url,
                 notes=gate["reason"],
@@ -524,22 +576,23 @@ def _execute_single_task_playwright(
                 console.print(f"[yellow]⏭ Deferred #{task.get('order_index')} ({gate['reason']}) -> advancing to next URL[/yellow]")
                 return _close_extra_tabs(context, page)
             if outcome == "skip":
-                api.update_task(campaign_id, task_id, status="SKIPPED", notes="Skipped at verification gate", log_line="Skipped by user")
+                _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped at verification gate", log_line="Skipped by user")
                 return _close_extra_tabs(context, page)
             if outcome == "done":
-                api.update_task(campaign_id, task_id, status="SUBMITTED", submitted_backlink_url=page.url, notes="Submitted manually", log_line="Marked submitted by user")
+                _safe_api_update(api, campaign_id, task_id, status="SUBMITTED", submitted_backlink_url=page.url, notes="Submitted manually", log_line="Marked submitted by user")
                 return _close_extra_tabs(context, page)
             snapshot = _wait_for_spa_hydration(page, max_wait_ms=2000)
 
-        # Check if backlink is live or confirmation screen reached after submitting
-        vis_low = str(snapshot.get("visible_text_sample") or "").lower()
-        if form_advanced_after_submit:
+        # Track whether user is now authenticated
+        if form_advanced_after_submit and is_logged_in_screen(snapshot, page_url=page.url):
+            if not authenticated_ok:
+                authenticated_ok = True
+                console.print(f"  [bold green]↳ Step {step_num}: Auth Succeeded (Logged In)[/bold green] on {page.url}")
             try:
                 if _verify_live_backlink_in_html(page.content(), project_kit):
                     _update_browser_hud(page, task_label, "✓ Live backlink verified!", color="#22c55e")
-                    api.update_task(
-                        campaign_id,
-                        task_id,
+                    _safe_api_update(
+                        api, campaign_id, task_id,
                         status="LIVE_VERIFIED",
                         submitted_backlink_url=page.url,
                         notes=f"Live backlink verified on {page.url}",
@@ -554,23 +607,25 @@ def _execute_single_task_playwright(
             snapshot,
             project_kit=project_kit,
             submission_type=sub_type,
-            already_registered=form_advanced_after_submit and not placed_project_url,
+            already_registered=authenticated_ok or form_advanced_after_submit,
             clicked_signatures=clicked_signatures,
             username_attempt=username_attempt,
+            page_url=page.url,
+            force_auth_switch=pending_auth_switch,
         )
-
+        pending_auth_switch = ""
         mode = plan.get("mode")
+        auth_screen = plan.get("auth_screen") or "LANDING"
 
         if mode == "NEEDS_USER_FILE":
-            api.update_task(
-                campaign_id,
-                task_id,
+            _safe_api_update(
+                api, campaign_id, task_id,
                 status="NEEDS_USER_ACTION",
                 submitted_backlink_url=page.url,
                 notes=plan["reason"],
                 log_line=plan["reason"],
             )
-            console.print(f"[yellow]⏭ #{task.get('order_index')} requires media file upload — marked NEEDS_USER_ACTION & advancing[/yellow]")
+            console.print(f"[yellow]⏭ #{task.get('order_index')} requires media file upload — advancing[/yellow]")
             return _close_extra_tabs(context, page)
 
         if mode in ("CLICK_LINK", "CLICK_ELEMENT"):
@@ -578,9 +633,9 @@ def _execute_single_task_playwright(
             sig = target_info.get("sig") or f"sel:{plan.get('nav_selector')}"
             clicked_signatures.add(sig)
             label_desc = target_info.get("label") or plan.get("nav_href") or "CTA"
-            _update_browser_hud(page, task_label, f"Step {step_num}: Clicking '{label_desc}'...")
-            api.update_task(campaign_id, task_id, status="RUNNING", log_line=f"Step {step_num}: Clicking '{label_desc}'")
-            console.print(f"  [cyan]↳ Step {step_num}:[/cyan] Clicking [bold]{label_desc}[/bold]")
+            _update_browser_hud(page, task_label, f"Step {step_num} [{auth_screen}]: Clicking '{label_desc}'...")
+            _safe_api_update(api, campaign_id, task_id, status="RUNNING", log_line=f"Step {step_num} [{auth_screen}]: Clicking '{label_desc}'")
+            console.print(f"  [cyan]↳ Step {step_num} [{auth_screen}]:[/cyan] Clicking [bold]{label_desc}[/bold]")
 
             prev_pages_len = len(context.pages)
             clicked_ok = False
@@ -605,25 +660,32 @@ def _execute_single_task_playwright(
             break
 
         if mode == "FILL_AND_SUBMIT":
-            fp_key = f"{page.url.split('?')[0]}::{plan.get('form_fingerprint', '')}"
+            fp_key = f"{page.url.split('?')[0]}::{auth_screen}::{plan.get('form_fingerprint', '')}"
             prev_tries = submitted_form_attempts.get(fp_key, 0)
 
-            # Stuck-form loop breaker: never repeat the same stuck form more than once (twice only if retrying username collision)!
             if prev_tries >= 1:
-                err_low = last_validation_err.lower()
-                if prev_tries == 1 and any(w in err_low for w in ("taken", "already in use", "unavailable", "username")):
+                if prev_tries == 1 and switched_auth_count == 0 and any(w in err_blob for w in SIGNUP_TO_LOGIN_ERROR_MARKERS):
+                    console.print(f"  [yellow]↳ Email already registered — auto-switching from Signup to Login![/yellow]")
+                    pending_auth_switch = "TO_LOGIN"
+                    switched_auth_count += 1
+                    continue
+                if prev_tries == 1 and switched_auth_count == 0 and any(w in err_blob for w in LOGIN_TO_SIGNUP_ERROR_MARKERS):
+                    console.print(f"  [yellow]↳ Account not found on Login — auto-switching to Sign Up![/yellow]")
+                    pending_auth_switch = "TO_SIGNUP"
+                    switched_auth_count += 1
+                    continue
+                if prev_tries == 1 and any(w in last_validation_err.lower() for w in ("taken", "already in use", "unavailable", "username")):
                     username_attempt += 1
                 else:
-                    reason_msg = f"Form rejected submission: {last_validation_err}" if last_validation_err else "Form remained locked (hidden captcha or email/domain restriction)"
-                    api.update_task(
-                        campaign_id,
-                        task_id,
+                    reason_msg = f"{auth_screen} rejected: {last_validation_err}" if last_validation_err else f"{auth_screen} form stayed on page (invalid credentials, hidden captcha, or manual verification required)"
+                    _safe_api_update(
+                        api, campaign_id, task_id,
                         status="NEEDS_USER_ACTION",
                         submitted_backlink_url=page.url,
                         notes=reason_msg,
-                        log_line=f"Stopped repeating stuck form on {page.url}: {reason_msg}",
+                        log_line=f"Stopped repeating {auth_screen} form on {page.url}: {reason_msg}",
                     )
-                    console.print(f"[yellow]⏭ Stopped stuck form #{task.get('order_index')} ({reason_msg}) -> moving to next URL[/yellow]")
+                    console.print(f"[yellow]⏭ Stopped {auth_screen} form #{task.get('order_index')} ({reason_msg[:85]}) -> next URL[/yellow]")
                     return _close_extra_tabs(context, page)
 
             submitted_form_attempts[fp_key] = prev_tries + 1
@@ -638,7 +700,7 @@ def _execute_single_task_playwright(
                 if act == "noop_already_filled":
                     filled_purposes.append(purpose)
                     continue
-                _update_browser_hud(page, task_label, f"Step {step_num}: Filling {purpose}...")
+                _update_browser_hud(page, task_label, f"Step {step_num} [{auth_screen}]: Filling {purpose}...")
                 try:
                     if act in ("fill", "fill_date", "fill_rich"):
                         if _fill_field_atomic(page, sel, val, action_type=act):
@@ -650,7 +712,11 @@ def _execute_single_task_playwright(
                         filled_purposes.append(purpose)
                     elif act == "check":
                         _highlight_element(page, sel)
-                        page.locator(sel).first.check(timeout=3000)
+                        loc = page.locator(sel).first
+                        try:
+                            loc.check(timeout=3000)
+                        except Exception:
+                            loc.click(timeout=3000)
                         filled_purposes.append(purpose)
                     elif act == "upload":
                         page.locator(sel).first.set_input_files(val, timeout=5000)
@@ -663,18 +729,17 @@ def _execute_single_task_playwright(
             if not filled_purposes:
                 break
 
-            console.print(f"  [green]↳ Step {step_num}:[/green] Auto-filled [bold]{', '.join(filled_purposes)}[/bold]")
-            api.update_task(
-                campaign_id,
-                task_id,
+            console.print(f"  [green]↳ Step {step_num} [{auth_screen}]:[/green] Filled [bold]{', '.join(filled_purposes)}[/bold]")
+            _safe_api_update(
+                api, campaign_id, task_id,
                 status="RUNNING",
-                log_line=f"Step {step_num}: Auto-filled {', '.join(filled_purposes)}",
+                log_line=f"Step {step_num} [{auth_screen}]: Filled {', '.join(filled_purposes)}",
             )
 
             if confirm_before_submit and sys.stdin.isatty():
                 ans = input("Submit pre-filled form? ([Enter]=yes / s=skip): ").strip().lower()
                 if ans in ("s", "skip"):
-                    api.update_task(campaign_id, task_id, status="SKIPPED", notes="Skipped before submit", log_line="Skipped by user")
+                    _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped before submit", log_line="Skipped by user")
                     return _close_extra_tabs(context, page)
 
             url_before = page.url
@@ -683,8 +748,8 @@ def _execute_single_task_playwright(
             if sub_sel:
                 try:
                     _highlight_element(page, sub_sel)
-                    _update_browser_hud(page, task_label, f"Step {step_num}: Submitting form...")
-                    page.locator(sub_sel).first.click(timeout=5000)
+                    _update_browser_hud(page, task_label, f"Step {step_num} [{auth_screen}]: Submitting...")
+                    page.locator(sub_sel).first.click(timeout=5500)
                     clicked_submit = True
                 except Exception:
                     clicked_submit = False
@@ -697,30 +762,42 @@ def _execute_single_task_playwright(
 
             page.wait_for_timeout(2800)
 
-            # Check if form genuinely advanced (URL changed, new screen rendered, or success message appeared)
-            after_snap = _wait_for_spa_hydration(page, max_wait_ms=2200)
+            after_snap = _wait_for_spa_hydration(page, max_wait_ms=2400)
             after_fp = "|".join(sorted(f["selector"] for f in (after_snap.get("fields") or [])))
             after_vis_low = str(after_snap.get("visible_text_sample") or "").lower()
             after_errs = after_snap.get("validation_errors") or []
             if after_errs:
                 last_validation_err = after_errs[0]
+            after_err_blob = (" ".join(after_errs) + " " + after_vis_low[:1200]).lower()
+
+            # Check immediate Signup <-> Login switch signals right after submitting!
+            if auth_screen == "SIGNUP" and switched_auth_count == 0 and any(w in after_err_blob for w in SIGNUP_TO_LOGIN_ERROR_MARKERS):
+                console.print(f"  [yellow]↳ Email already registered on {task.get('domain_name')} — switching to Log In![/yellow]")
+                pending_auth_switch = "TO_LOGIN"
+                switched_auth_count += 1
+                continue
+            if auth_screen == "LOGIN" and switched_auth_count == 0 and any(w in after_err_blob for w in LOGIN_TO_SIGNUP_ERROR_MARKERS):
+                console.print(f"  [yellow]↳ Account not registered yet on {task.get('domain_name')} — switching to Sign Up![/yellow]")
+                pending_auth_switch = "TO_SIGNUP"
+                switched_auth_count += 1
+                continue
 
             url_changed = page.url.split("#")[0] != url_before.split("#")[0]
             has_success_banner = any(phr in after_vis_low for phr in SUBMISSION_SUCCESS_PHRASES)
             same_form_still_stuck = (not url_changed) and (after_fp == plan.get("form_fingerprint", "")) and not has_success_banner
 
             if clicked_submit and not same_form_still_stuck:
-                # Ensure it didn't just redirect to an external SSO login wall like accounts.google.com
                 sso_check = detect_human_verification_gate("", page.url, after_snap.get("page_title") or "", dom_snapshot=after_snap)
                 if not (sso_check["gated"] and sso_check.get("gate_type") == "SSO_LOGIN_WALL"):
                     form_advanced_after_submit = True
+                    if is_logged_in_screen(after_snap, page_url=page.url):
+                        authenticated_ok = True
 
             try:
                 if _verify_live_backlink_in_html(page.content(), project_kit):
                     _update_browser_hud(page, task_label, "✓ Live backlink verified!", color="#22c55e")
-                    api.update_task(
-                        campaign_id,
-                        task_id,
+                    _safe_api_update(
+                        api, campaign_id, task_id,
                         status="LIVE_VERIFIED",
                         submitted_backlink_url=page.url,
                         notes=f"Live backlink verified on {page.url}",
@@ -733,9 +810,8 @@ def _execute_single_task_playwright(
 
             if form_advanced_after_submit and placed_project_url:
                 _update_browser_hud(page, task_label, "✓ Backlink form submitted!", color="#22c55e")
-                api.update_task(
-                    campaign_id,
-                    task_id,
+                _safe_api_update(
+                    api, campaign_id, task_id,
                     status="SUBMITTED",
                     submitted_backlink_url=page.url,
                     notes="Form submitted with target website URL (pending moderation or profile review)",
@@ -748,33 +824,143 @@ def _execute_single_task_playwright(
 
         break
 
-    if form_advanced_after_submit:
-        api.update_task(
-            campaign_id,
-            task_id,
+    if authenticated_ok or form_advanced_after_submit:
+        email_used = project_kit.get("contact_email") or "campaign email"
+        _safe_api_update(
+            api, campaign_id, task_id,
             status="SUBMITTED",
             submitted_backlink_url=page.url,
-            notes="Account signup / submission step completed (check campaign email inbox if confirmation link is required)",
-            log_line=f"Completed signup/submission transition to {page.url}",
+            notes=f"{'Logged in / Signed up' if authenticated_ok else 'Auth form completed'} ({email_used}) — add profile URL if prompted",
+            log_line=f"Completed auth/submission transition to {page.url}",
         )
-        console.print(f"[green]✓ SUBMITTED (Signup / Check Email):[/green] {page.url}")
+        console.print(f"[green]✓ SUBMITTED ({'Authenticated' if authenticated_ok else 'Auth Completed'}):[/green] {page.url}")
     else:
         note_txt = (
             f"Validation error: {last_validation_err}"
             if last_validation_err
-            else f"No open public submission form detected on {task.get('domain_name')} (login-walled or outreach-only)"
+            else f"No open public signup/submission form detected on {task.get('domain_name')}"
         )
-        api.update_task(
-            campaign_id,
-            task_id,
+        _safe_api_update(
+            api, campaign_id, task_id,
             status="NEEDS_USER_ACTION",
             submitted_backlink_url=page.url,
             notes=note_txt,
             log_line=f"Auto-deferred {page.url}: {note_txt}",
         )
-        console.print(f"[yellow]⏭ Deferred #{task.get('order_index')} ({note_txt[:90]}) -> moving to next URL[/yellow]")
+        console.print(f"[yellow]⏭ Deferred #{task.get('order_index')} ({note_txt[:90]}) -> next URL[/yellow]")
 
     return _close_extra_tabs(context, page)
+
+
+def _apply_credential_overrides(
+    project_kit: Dict[str, Any],
+    email_override: str = "",
+    password_override: str = "",
+) -> Dict[str, Any]:
+    updated = dict(project_kit or {})
+    if email_override and email_override.strip():
+        updated["contact_email"] = email_override.strip()
+    if password_override and password_override.strip():
+        updated["signup_password"] = password_override.strip()
+    return updated
+
+
+def _launch_chrome_context(pw: Any, profile_dir: str, headless: bool) -> Any:
+    chrome_candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    detected_chrome_bin = next((p for p in chrome_candidates if os.path.exists(p)), None)
+    os.makedirs(profile_dir, exist_ok=True)
+    ignore_flags = ["--enable-automation"]
+    if sys.platform in ("darwin", "win32"):
+        ignore_flags.append("--no-sandbox")
+    launch_kwargs: Dict[str, Any] = {
+        "user_data_dir": profile_dir,
+        "headless": headless,
+        "viewport": {"width": 1320, "height": 860},
+        "ignore_default_args": ignore_flags,
+        "args": ["--disable-blink-features=AutomationControlled"],
+    }
+    if detected_chrome_bin:
+        try:
+            return pw.chromium.launch_persistent_context(executable_path=detected_chrome_bin, **launch_kwargs)
+        except Exception:
+            pass
+    return pw.chromium.launch_persistent_context(**launch_kwargs)
+
+
+def run_test_auth_single_url(
+    target_url: str,
+    email: str,
+    password: str,
+    project_url: str = "https://rizeworld.in/",
+    brand_name: str = "RizeWorld",
+    headless: bool = False,
+    profile_dir: str = "./data/agent_browser_profile",
+) -> None:
+    """Dedicated single-site Login & Signup trainer/verifier (`./dataengine agent test-auth`)."""
+    pw_sync_mod = importlib.import_module("playwright.sync_api")
+    sync_playwright = getattr(pw_sync_mod, "sync_playwright")
+
+    kit: Dict[str, Any] = {
+        "project_url": project_url,
+        "domain_name": project_url.replace("https://", "").replace("http://", "").split("/")[0],
+        "brand_name": brand_name,
+        "username": f"{brand_name.lower().replace(' ', '')[:12]}_official",
+        "contact_email": email.strip(),
+        "signup_password": password.strip(),
+        "short_bio": f"{brand_name} official website",
+        "long_description": f"{brand_name} resources and digital solutions.",
+        "category": "Business & Services",
+        "anchor_keywords": [brand_name],
+    }
+    sub_info = detect_submission_opportunity(target_url, fetch_live=False)
+    synthetic_task = {
+        "task_id": "test_auth_001",
+        "order_index": 1,
+        "target_url": target_url,
+        "domain_name": sub_info.get("domain_name") or target_url,
+        "lp_da_display": 0.0,
+        "submission_type": sub_info.get("primary_type") or "Profile Creation",
+        "action_url": sub_info.get("action_url") or target_url,
+    }
+
+    console.print(
+        Panel(
+            f"[bold cyan]RizeMetrics Auth (Login / Signup) Trainer[/bold cyan]\n"
+            f"Target Site: [bold]{synthetic_task['action_url']}[/bold]\n"
+            f"Email: [green]{email}[/green] | Password: [green]{'*' * len(password)}[/green]",
+            border_style="cyan",
+        )
+    )
+    try:
+        with sync_playwright() as pw:
+            context = _launch_chrome_context(pw, profile_dir=profile_dir, headless=headless)
+            page = context.pages[0] if context.pages else context.new_page()
+            try:
+                _execute_single_task_playwright(
+                    context=context,
+                    page=page,
+                    api=None,
+                    campaign_id="test_auth",
+                    task=synthetic_task,
+                    project_kit=kit,
+                    interactive=False,
+                    confirm_before_submit=False,
+                )
+            finally:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Stopped by user (Ctrl+C).[/yellow]")
 
 
 def _run_assisted_system_browser_loop(
@@ -801,6 +987,8 @@ def _run_assisted_system_browser_loop(
 def run_local_browser_agent(
     campaign_id: str = "latest",
     server_url: str = "https://rizemetricstool.com",
+    email: str = "",
+    password: str = "",
     headless: bool = False,
     skip_gated: bool = True,
     interactive: bool = False,
@@ -808,7 +996,7 @@ def run_local_browser_agent(
     reset_unfinished: bool = False,
     profile_dir: str = "./data/agent_browser_profile",
 ) -> None:
-    """Entry point for `./dataengine agent run [--campaign <ID>] [--server <URL>]`."""
+    """Entry point for `./dataengine agent run`."""
     api = AgentApiClient(server_url)
     worker_id = f"desktop-{os.uname().nodename if hasattr(os, 'uname') else 'local'}"
 
@@ -821,11 +1009,8 @@ def run_local_browser_agent(
                     f"[bold yellow]No Active Campaign Found on {server_url}[/bold yellow]\n\n"
                     "Pehle Web Dashboard par Campaign Queue create karein:\n"
                     f"  1. Open [bold cyan]{server_url}[/bold cyan] in your browser\n"
-                    "  2. Upload your CSV & filter High-Quality URLs (DA > 40, PA > 40, Spam < 10%)\n"
-                    "  3. Click [bold green]🤖 Start Backlink Agent[/bold green]\n"
-                    "  4. Enter your Project Website URL & click [bold green]🚀 Queue Filtered URLs & Generate Agent Command[/bold green]\n"
-                    "  5. Phir terminal mein yeh exact command run karein:\n"
-                    f"     [bold cyan]./dataengine agent run --server {server_url}[/bold cyan]",
+                    "  2. Upload CSV -> Click [bold green]🤖 Start Backlink Agent[/bold green]\n"
+                    "  3. Phir run karein: [bold cyan]./dataengine agent run --server https://rizemetricstool.com[/bold cyan]",
                     border_style="yellow",
                 )
             )
@@ -849,13 +1034,14 @@ def run_local_browser_agent(
             pass
 
     summary = camp.get("summary") or {}
+    camp_kit = _apply_credential_overrides(camp.get("project_kit") or {}, email_override=email, password_override=password)
     console.print(
         Panel(
-            f"[bold green]RizeMetrics Fully Automated Chrome Backlink Agent[/bold green]\n"
+            f"[bold green]RizeMetrics Autonomous Login, Signup & Backlink Agent[/bold green]\n"
             f"[white]Campaign ID:[/white] [cyan]{campaign_id}[/cyan]\n"
             f"[white]Project Website:[/white] [bold]{camp.get('project_url')}[/bold] ({camp.get('brand_name')})\n"
-            f"[white]Queue Status:[/white] {summary.get('pending', 0)} Pending / {summary.get('total', 0)} Total URLs\n"
-            f"[white]Mode:[/white] {'Interactive Pause' if interactive else '100% Autonomous Unattended Queue'}  [dim](Press Ctrl+C anytime to pause cleanly)[/dim]",
+            f"[white]Auth Email:[/white] [bold cyan]{camp_kit.get('contact_email')}[/bold cyan] | Password Override: {'Yes (CLI)' if password else 'Campaign Kit'}\n"
+            f"[white]Queue Status:[/white] {summary.get('pending', 0)} Pending / {summary.get('total', 0)} Total URLs",
             border_style="green",
         )
     )
@@ -868,48 +1054,15 @@ def run_local_browser_agent(
         _run_assisted_system_browser_loop(api, campaign_id, worker_id=worker_id)
         return
 
-    chrome_candidates = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-        "/usr/bin/google-chrome",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    ]
-    detected_chrome_bin = next((p for p in chrome_candidates if os.path.exists(p)), None)
-
-    os.makedirs(profile_dir, exist_ok=True)
     current_task_id: Optional[str] = None
-
     try:
         with sync_playwright() as pw:
-            ignore_flags = ["--enable-automation"]
-            if sys.platform in ("darwin", "win32"):
-                ignore_flags.append("--no-sandbox")
-            launch_kwargs: Dict[str, Any] = {
-                "user_data_dir": profile_dir,
-                "headless": headless,
-                "viewport": {"width": 1320, "height": 860},
-                "ignore_default_args": ignore_flags,
-                "args": ["--disable-blink-features=AutomationControlled"],
-            }
-            context = None
-            if detected_chrome_bin:
-                try:
-                    context = pw.chromium.launch_persistent_context(
-                        executable_path=detected_chrome_bin,
-                        **launch_kwargs,
-                    )
-                except Exception:
-                    context = None
-            if context is None:
-                try:
-                    context = pw.chromium.launch_persistent_context(**launch_kwargs)
-                except Exception as launch_err:
-                    console.print(f"[red]Browser launch failed: {launch_err}[/red]")
-                    _run_assisted_system_browser_loop(api, campaign_id, worker_id=worker_id)
-                    return
+            try:
+                context = _launch_chrome_context(pw, profile_dir=profile_dir, headless=headless)
+            except Exception as launch_err:
+                console.print(f"[red]Browser launch failed: {launch_err}[/red]")
+                _run_assisted_system_browser_loop(api, campaign_id, worker_id=worker_id)
+                return
 
             page = context.pages[0] if context.pages else context.new_page()
             try:
@@ -930,13 +1083,18 @@ def run_local_browser_agent(
                         break
 
                     current_task_id = claim["task"]["task_id"]
+                    merged_kit = _apply_credential_overrides(
+                        claim.get("project_kit") or {},
+                        email_override=email,
+                        password_override=password,
+                    )
                     page = _execute_single_task_playwright(
                         context=context,
                         page=page,
                         api=api,
                         campaign_id=campaign_id,
                         task=claim["task"],
-                        project_kit=claim.get("project_kit") or {},
+                        project_kit=merged_kit,
                         interactive=interactive and not skip_gated,
                         confirm_before_submit=confirm_before_submit,
                     )
@@ -949,23 +1107,20 @@ def run_local_browser_agent(
                     pass
     except KeyboardInterrupt:
         if current_task_id:
-            try:
-                api.update_task(
-                    campaign_id,
-                    current_task_id,
-                    status="PENDING",
-                    log_line="Paused by Ctrl+C — returned to PENDING queue",
-                )
-            except Exception:
-                pass
-        console.print("\n[bold yellow]⏹ Agent paused cleanly (Ctrl+C). Current unfinished URL returned to PENDING queue so you can resume anytime![/bold yellow]")
+            _safe_api_update(
+                api, campaign_id, current_task_id,
+                status="PENDING",
+                log_line="Paused by Ctrl+C — returned to PENDING queue",
+            )
+        console.print("\n[bold yellow]⏹ Agent paused cleanly (Ctrl+C). Current unfinished URL returned to PENDING queue![/bold yellow]")
     except Exception as outer_exc:
         if "TargetClosedError" in type(outer_exc).__name__ or "closed" in str(outer_exc).lower():
             if current_task_id:
-                try:
-                    api.update_task(campaign_id, current_task_id, status="PENDING", log_line="Browser closed — returned to PENDING queue")
-                except Exception:
-                    pass
+                _safe_api_update(
+                    api, campaign_id, current_task_id,
+                    status="PENDING",
+                    log_line="Browser closed — returned to PENDING queue",
+                )
             console.print("\n[bold yellow]⏹ Chrome window closed. Progress saved — run the command again anytime to resume![/bold yellow]")
         else:
             raise
@@ -977,15 +1132,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="RizeMetrics Autonomous Chrome Backlink Agent")
     parser.add_argument("--campaign", default="latest", help="Campaign ID (defaults to 'latest')")
     parser.add_argument("--server", default="https://rizemetricstool.com", help="Dashboard server URL")
+    parser.add_argument("--email", default="", help="Override login/signup email")
+    parser.add_argument("--password", default="", help="Override login/signup password")
     parser.add_argument("--headless", action="store_true", help="Run headless")
     parser.add_argument("--interactive", action="store_true", help="Wait for terminal Enter on gated sites")
-    parser.add_argument("--reset-unfinished", action="store_true", help="Re-queue FAILED/RUNNING tasks back to PENDING before starting")
+    parser.add_argument("--reset-unfinished", action="store_true", help="Re-queue FAILED/RUNNING/NEEDS_USER_ACTION tasks back to PENDING")
     parser.add_argument("--confirm-before-submit", action="store_true", help="Pause before final Submit click")
     args = parser.parse_args()
 
     run_local_browser_agent(
         campaign_id=args.campaign,
         server_url=args.server,
+        email=args.email,
+        password=args.password,
         headless=args.headless,
         interactive=args.interactive,
         reset_unfinished=args.reset_unfinished,

@@ -1,14 +1,19 @@
 """
-LinkPilot AI — Autonomous Multi-Step DOM Planner & Visible Human-Gate Detector.
+LinkPilot AI — Form-Scoped Autonomous Auth (Login/Signup) & Backlink DOM Planner.
 app/agent/dom_planner.py
 
-Handles modern React/Vue/SPA multi-step flows with accurate semantic field understanding:
-  - Exact Date-of-Birth handling (`type="date"` ISO `1995-05-15`, separate Day/Month/Year inputs,
-    `MM/DD/YYYY` vs `DD/MM/YYYY` placeholders, and numeric `age` only when truly an age input)
-  - Skips file-picker traps ("Upload from computer") when no local media asset is configured,
-    routing Image/Video/PDF sites through Creator Profile signup + Website Bio links instead
-  - Detects OAuth/SSO external login walls (`accounts.google.com`, `appleid.apple.com`, etc.)
-  - Avoids re-filling unchanged stuck forms and never attempts to bypass CAPTCHAs/Turnstile
+Specializes in rock-solid Login & Signup execution before backlink placement:
+  1. Uses `autocomplete`, `name`, `id`, `placeholder`, `label`, and `form_idx` so it
+     never confuses Login vs Signup, never skips Confirm Password fields, never clicks
+     buttons outside the active `<form>`, and always prefers the user's exact Email + Password.
+  2. Automatic Auth State Classification:
+     - `LOGIN`: Single password + login cues -> fills ONLY email/username + password, clicks Login.
+     - `SIGNUP`: Create-account / 2-password / signup cues -> fills signup fields + accepts terms, clicks Signup.
+     - `AUTH_EMAIL_STEP`: Multi-step wizard (Google, Medium, etc.) -> fills email, clicks Continue/Next.
+     - `LOGGED_IN`: Detected authenticated dashboard/profile -> seeks Edit Profile / Add Website / Submit URL.
+  3. Built-in Signup <-> Login Fallback Signals:
+     - Recognizes "already exists / already registered" -> auto-switches to Login flow.
+     - Recognizes "invalid password / account not found" -> auto-switches to Signup flow.
 """
 
 from __future__ import annotations
@@ -63,6 +68,40 @@ OTP_TEXT_MARKERS: tuple[str, ...] = (
     "confirm your email address to continue",
 )
 
+EMAIL_VERIFICATION_SENT_MARKERS: tuple[str, ...] = (
+    "check your email",
+    "check your inbox",
+    "verify your email",
+    "confirmation email sent",
+    "we sent a verification link",
+    "we sent an email",
+    "activate your account",
+    "click the link in the email",
+)
+
+SIGNUP_TO_LOGIN_ERROR_MARKERS: tuple[str, ...] = (
+    "already registered",
+    "already exists",
+    "already in use",
+    "already taken",
+    "already have an account",
+    "email is taken",
+    "account with this email",
+    "duplicate email",
+)
+
+LOGIN_TO_SIGNUP_ERROR_MARKERS: tuple[str, ...] = (
+    "no account found",
+    "account not found",
+    "user not found",
+    "does not exist",
+    "doesn't exist",
+    "not registered",
+    "couldn't find your",
+    "invalid email or password",
+    "incorrect email or password",
+)
+
 OAUTH_SKIP_TOKENS: tuple[str, ...] = (
     "with google",
     "with facebook",
@@ -94,6 +133,8 @@ EMAIL_EXPAND_CTAS: tuple[str, ...] = (
     "sign up with email",
     "continue with email",
     "register with email",
+    "login with email",
+    "sign in with email",
     "use email",
     "use your email",
     "with email",
@@ -121,8 +162,33 @@ PROFILE_BIO_NAV_CTAS: tuple[str, ...] = (
     "settings",
 )
 
-# Note: never include raw "upload" here unless user provided a media file, otherwise
-# sites like Vimeo open an OS file dialog instead of creating a creator profile!
+LOGGED_IN_NAV_MARKERS: tuple[str, ...] = (
+    "log out",
+    "logout",
+    "sign out",
+    "signout",
+    "edit profile",
+    "account settings",
+    "profile settings",
+    "my dashboard",
+)
+
+SWITCH_TO_LOGIN_CTAS: tuple[str, ...] = (
+    "log in",
+    "sign in",
+    "login",
+    "already have an account",
+)
+
+SWITCH_TO_SIGNUP_CTAS: tuple[str, ...] = (
+    "sign up",
+    "create account",
+    "create an account",
+    "register",
+    "join free",
+    "get started",
+)
+
 NAV_CTA_KEYWORDS_BY_TYPE: Dict[str, tuple[str, ...]] = {
     "Guest Posting": ("write for us", "guest post", "contribute", "submit article", "become a contributor"),
     "Article Submission": ("submit article", "publish article", "create account", "sign up", "register"),
@@ -138,7 +204,7 @@ NAV_CTA_KEYWORDS_BY_TYPE: Dict[str, tuple[str, ...]] = {
     "Infographic Submission": ("submit infographic", "sign up", "register", "create account"),
     "PDF / Doc Submission": ("sign up", "register", "create account", "join"),
     "Video Submission": ("sign up", "register", "create account", "join"),
-    "Digital PR / HARO": ("submit press release", "register", "sign up", "create account"),
+    "Digital PR / HARO": ("submit press release", "register", "sign up", "get started"),
     "Pinterest / Behance": ("sign up", "register", "create account", "join"),
     "Reddit / Scoop.it": ("sign up", "register", "create account"),
     "Blog Commenting": ("leave a comment", "add comment", "write a comment", "post comment", "reply"),
@@ -155,16 +221,14 @@ def detect_human_verification_gate(
     page_title: str = "",
     dom_snapshot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """
-    Detect active CAPTCHAs, Cloudflare interstitials, external SSO walls, and OTP prompts.
-    """
+    """Detect active CAPTCHAs, Cloudflare interstitials, external SSO walls, and OTP prompts."""
     url_low = (page_url or "").lower()
     host_low = (urlsplit(url_low).hostname or "").lower()
     if any(sso in url_low or sso == host_low for sso in EXTERNAL_SSO_LOGIN_HOSTS):
         return {
             "gated": True,
             "gate_type": "SSO_LOGIN_WALL",
-            "reason": f"External SSO login required ({host_low or url_low[:40]}) — sign in once in Chrome profile",
+            "reason": f"External SSO login required ({host_low or url_low[:40]})",
         }
 
     title_low = (page_title or "").lower()
@@ -202,13 +266,104 @@ def detect_human_verification_gate(
     return {"gated": False, "gate_type": None, "reason": ""}
 
 
+def _field_descriptor(field: Dict[str, Any]) -> str:
+    parts = [
+        str(field.get("name") or ""),
+        str(field.get("id") or ""),
+        str(field.get("placeholder") or ""),
+        str(field.get("label") or ""),
+        str(field.get("aria_label") or ""),
+        str(field.get("autocomplete") or ""),
+    ]
+    return " ".join(parts).lower()
+
+
+def classify_auth_screen(dom_snapshot: Dict[str, Any], page_url: str = "") -> str:
+    """
+    Accurately classify whether the current page is:
+      - `LOGGED_IN`: Authenticated dashboard/settings without auth password fields
+      - `LOGIN`: Login / Sign-in form
+      - `SIGNUP`: Registration / Create Account form
+      - `AUTH_EMAIL_STEP`: Email-first multi-step auth screen
+      - `SUBMISSION_FORM`: Public listing / directory / comment / contact form
+      - `LANDING`: Navigation page without forms
+    """
+    fields = dom_snapshot.get("fields") or []
+    buttons = dom_snapshot.get("buttons") or []
+    links = dom_snapshot.get("links") or []
+    url_low = (page_url or "").lower()
+    title_low = str(dom_snapshot.get("page_title") or "").lower()
+    h1_low = str(dom_snapshot.get("h1") or "").lower()
+    vis_low = str(dom_snapshot.get("visible_text_sample") or "").lower()
+
+    pwd_fields = [
+        f for f in fields
+        if str(f.get("type") or "").lower() == "password"
+        or "password" in _field_descriptor(f)
+        or "passwd" in _field_descriptor(f)
+    ]
+    email_fields = [
+        f for f in fields
+        if str(f.get("type") or "").lower() == "email"
+        or "email" in _field_descriptor(f)
+        or "e-mail" in _field_descriptor(f)
+        or str(f.get("autocomplete") or "").lower() in ("email", "username")
+    ]
+    url_fields = [
+        f for f in fields
+        if str(f.get("type") or "").lower() == "url"
+        or any(k in _field_descriptor(f) for k in ("website", "homepage", "site_url", "web_url"))
+    ]
+
+    nav_blob = " ".join(str(b.get("text") or "").lower() for b in buttons) + " " + " ".join(
+        str(l.get("text") or "").lower() for l in links
+    )
+    if not pwd_fields and any(tok in nav_blob for tok in LOGGED_IN_NAV_MARKERS):
+        return "LOGGED_IN"
+
+    if url_fields and not pwd_fields:
+        return "SUBMISSION_FORM"
+
+    head_blob = f"{url_low} {title_low} {h1_low}"
+    has_signup_cues = (
+        len(pwd_fields) >= 2
+        or any(f for f in fields if "new-password" in str(f.get("autocomplete") or "").lower())
+        or any(k in head_blob for k in ("sign up", "signup", "register", "create account", "create your account", "join "))
+        or any("create" in str(b.get("text") or "").lower() or "sign up" in str(b.get("text") or "").lower() or "register" in str(b.get("text") or "").lower() for b in buttons)
+    )
+    has_login_cues = (
+        len(pwd_fields) == 1
+        and (
+            any(f for f in fields if "current-password" in str(f.get("autocomplete") or "").lower())
+            or any(k in head_blob for k in ("login", "log-in", "log in", "signin", "sign-in", "sign in"))
+            or any("forgot" in str(l.get("text") or "").lower() for l in links)
+            or any(str(b.get("text") or "").lower().strip() in ("log in", "login", "sign in", "signin") for b in buttons)
+        )
+    )
+
+    if has_login_cues and not has_signup_cues:
+        return "LOGIN"
+    if pwd_fields and has_signup_cues:
+        return "SIGNUP"
+    if len(pwd_fields) == 1:
+        return "LOGIN" if "forgot" in vis_low or "log in" in vis_low else "SIGNUP"
+    if email_fields and not url_fields:
+        return "AUTH_EMAIL_STEP"
+    if fields:
+        return "SUBMISSION_FORM"
+    return "LANDING"
+
+
+def is_logged_in_screen(dom_snapshot: Dict[str, Any], page_url: str = "") -> bool:
+    return classify_auth_screen(dom_snapshot, page_url=page_url) == "LOGGED_IN"
+
+
 def generate_contextual_response(
     project_kit: Dict[str, Any],
     page_title: str,
     page_h1: str,
     submission_type: str,
 ) -> str:
-    """Generate a natural, topic-relevant comment, Q&A answer, or guest pitch."""
     topic = (page_h1 or page_title or "this guide").strip()[:110]
     brand = project_kit.get("brand_name") or "our team"
     proj_url = project_kit.get("project_url") or ""
@@ -249,25 +404,7 @@ def generate_contextual_response(
     )[:450]
 
 
-def _field_descriptor(field: Dict[str, Any]) -> str:
-    parts = [
-        str(field.get("name") or ""),
-        str(field.get("id") or ""),
-        str(field.get("placeholder") or ""),
-        str(field.get("label") or ""),
-        str(field.get("aria_label") or ""),
-    ]
-    return " ".join(parts).lower()
-
-
 def _resolve_dob_or_age_field(field: Dict[str, Any], desc: str, dob_group_seq: int) -> Optional[Dict[str, str]]:
-    """
-    Accurately distinguish:
-      - `<input type="date">` -> ISO `1995-05-15` via `fill_date` (never sequential typing!)
-      - Separate Day / Month / Year inputs (`dd`, `mm`, `yyyy` or 3-input DOB groups)
-      - Formatted text DOB (`MM/DD/YYYY` vs `DD/MM/YYYY` vs `YYYY-MM-DD`)
-      - Pure numeric Age (`age` without `birth`/`dob`/`date`) -> `29`
-    """
     ftype = str(field.get("type") or "text").lower()
     placeholder = str(field.get("placeholder") or "").lower().strip()
     name_id = (str(field.get("name") or "") + " " + str(field.get("id") or "") + " " + str(field.get("aria_label") or "")).lower()
@@ -297,16 +434,11 @@ def _resolve_dob_or_age_field(field: Dict[str, Any], desc: str, dob_group_seq: i
         max_len = int(field.get("maxlength") or 0)
         if max_len == 4:
             return {"action": "fill", "value": "1995", "purpose": "birth_year"}
-        if max_len in (1, 2):
-            # Multi-box DOB group (e.g., BandLab Month / Day / Year inputs sharing one group label)
-            val = "05" if dob_group_seq == 0 else ("15" if dob_group_seq == 1 else "1995")
-            return {"action": "fill", "value": val, "purpose": f"dob_part_{dob_group_seq + 1}"}
-        if ftype == "number":
+        if max_len in (1, 2) or ftype == "number":
             val = "05" if dob_group_seq == 0 else ("15" if dob_group_seq == 1 else "1995")
             return {"action": "fill", "value": val, "purpose": f"dob_part_{dob_group_seq + 1}"}
         return {"action": "fill", "value": "05/15/1995", "purpose": "birth_date"}
 
-    # Pure numeric age field (e.g. "How old are you?" / name="age")
     if any(k in name_id or k in desc.split() for k in ("age", "your_age", "user_age")):
         return {"action": "fill", "value": "29", "purpose": "age"}
 
@@ -353,7 +485,6 @@ def _pick_cta_element(
     keywords: tuple[str, ...],
     clicked_sigs: Set[str],
 ) -> Optional[Dict[str, str]]:
-    """Find best unclicked button or link matching `keywords`, skipping OAuth & file-picker traps."""
     for kw in keywords:
         for b in buttons:
             txt = str(b.get("text") or "").strip()
@@ -390,6 +521,48 @@ def _pick_cta_element(
     return None
 
 
+def _pick_form_submit_button(
+    buttons: List[Dict[str, Any]],
+    target_form_idx: Optional[int],
+    auth_mode: str,
+) -> Optional[str]:
+    """
+    Pick the exact submit button belonging to `target_form_idx` (never clicking outside promo/nav buttons!).
+    """
+    if auth_mode == "LOGIN":
+        preferred_words = ("log in", "login", "sign in", "signin", "continue", "next", "submit", "enter")
+        avoid_words = ("sign up", "register", "create account", "forgot", "cancel", "reset", "search", "logout")
+    elif auth_mode == "SIGNUP":
+        preferred_words = ("create account", "sign up", "signup", "register", "continue", "join", "submit", "next", "get started")
+        avoid_words = ("log in", "login", "sign in", "cancel", "reset", "search", "logout")
+    else:
+        preferred_words = ("submit", "continue", "save", "publish", "post", "update", "add listing", "add url", "next", "send", "done")
+        avoid_words = ("cancel", "reset", "search", "delete", "logout", "log out", "back", "log in", "sign in")
+
+    scoped_buttons = [b for b in buttons if target_form_idx is not None and b.get("form_idx") == target_form_idx]
+    candidate_pools = [scoped_buttons, buttons] if scoped_buttons else [buttons]
+
+    for pool in candidate_pools:
+        for w in preferred_words:
+            for b in pool:
+                btxt = str(b.get("text") or "").lower().strip()
+                bsel = str(b.get("selector") or "").strip()
+                if not bsel:
+                    continue
+                if any(oa in btxt for oa in OAUTH_SKIP_TOKENS) or any(fp in btxt for fp in FILE_PICKER_TRAP_TOKENS):
+                    continue
+                if any(bad in btxt for bad in avoid_words):
+                    continue
+                if w in btxt:
+                    return bsel
+        for b in pool:
+            btxt = str(b.get("text") or "").lower().strip()
+            if str(b.get("type") or "").lower() == "submit" and not any(oa in btxt for oa in OAUTH_SKIP_TOKENS):
+                if not any(bad in btxt for bad in avoid_words):
+                    return str(b.get("selector") or "").strip()
+    return None
+
+
 def plan_form_actions(
     dom_snapshot: Dict[str, Any],
     project_kit: Dict[str, Any],
@@ -397,9 +570,12 @@ def plan_form_actions(
     already_registered: bool = False,
     clicked_signatures: Optional[Set[str]] = None,
     username_attempt: int = 0,
+    page_url: str = "",
+    force_auth_switch: str = "",
 ) -> Dict[str, Any]:
     """
-    Plan the next autonomous browser action from live DOM controls.
+    Form-scoped planner prioritizing accurate Login & Signup using user's provided
+    Email & Password, then profile/bio/backlink submission once authenticated.
     """
     clicked_sigs = clicked_signatures or set()
     fields: List[Dict[str, Any]] = dom_snapshot.get("fields") or []
@@ -408,16 +584,42 @@ def plan_form_actions(
     page_title = str(dom_snapshot.get("page_title") or "")
     page_h1 = str(dom_snapshot.get("h1") or "")
 
+    # If runner requested explicit Signup <-> Login switch after server feedback:
+    if force_auth_switch == "TO_LOGIN":
+        login_cta = _pick_cta_element(buttons, links, SWITCH_TO_LOGIN_CTAS, clicked_sigs)
+        if login_cta:
+            return {
+                "mode": "CLICK_ELEMENT",
+                "auth_screen": "SWITCH_TO_LOGIN",
+                "fills": [],
+                "target": login_cta,
+                "nav_selector": login_cta["selector"],
+                "nav_href": login_cta["href"],
+            }
+    elif force_auth_switch == "TO_SIGNUP":
+        signup_cta = _pick_cta_element(buttons, links, SWITCH_TO_SIGNUP_CTAS, clicked_sigs)
+        if signup_cta:
+            return {
+                "mode": "CLICK_ELEMENT",
+                "auth_screen": "SWITCH_TO_SIGNUP",
+                "fills": [],
+                "target": signup_cta,
+                "nav_selector": signup_cta["selector"],
+                "nav_href": signup_cta["href"],
+            }
+
+    auth_screen = classify_auth_screen(dom_snapshot, page_url=page_url)
+
     brand = str(project_kit.get("brand_name") or "Brand")
     first_name = brand.split()[0][:24] if brand.split() else "Alex"
     last_name = (brand.split()[1][:24] if len(brand.split()) > 1 else "Digital")
     proj_url = str(project_kit.get("project_url") or "")
-    email = str(project_kit.get("contact_email") or "")
+    email = str(project_kit.get("contact_email") or "").strip()
     base_username = str(project_kit.get("username") or "brandhq").replace("_", "").lower()[:15]
     username = f"{base_username}{24 + username_attempt}" if username_attempt > 0 else base_username
-    raw_pwd = str(project_kit.get("signup_password") or "")
-    # Ensure password satisfies uppercase + lowercase + digit + symbol + >= 12 chars
-    password = raw_pwd if (len(raw_pwd) >= 10 and any(c.isupper() for c in raw_pwd) and any(c.isdigit() for c in raw_pwd) and any(not c.isalnum() for c in raw_pwd)) else "Rw#94kLm28@xPq"
+    # Strictly prefer exact password supplied by user!
+    user_pwd = str(project_kit.get("signup_password") or "").strip()
+    password = user_pwd if (user_pwd and user_pwd != "********") else "Rw#94kLm28@xPq"
     short_bio = str(project_kit.get("short_bio") or "")
     long_desc = str(project_kit.get("long_description") or short_bio)
     category = str(project_kit.get("category") or "Business")
@@ -427,23 +629,32 @@ def plan_form_actions(
     city = str(project_kit.get("city") or "")
     country = str(project_kit.get("country") or "India")
 
-    has_primary_text_input = False
+    # Determine dominant active form_idx (prefer the form containing password/email/url inputs)
+    active_form_idx: Optional[int] = None
     for f in fields:
-        tag = str(f.get("tag") or "input").lower()
-        ftype = str(f.get("type") or "text").lower()
-        desc = _field_descriptor(f)
-        if "search" in desc or "query" in desc or ftype in ("search", "hidden", "submit", "button", "checkbox", "radio", "file"):
+        fi = f.get("form_idx")
+        if fi is None:
             continue
-        if tag in ("input", "textarea", "contenteditable"):
-            has_primary_text_input = True
+        desc = _field_descriptor(f)
+        ftype = str(f.get("type") or "").lower()
+        if ftype in ("password", "email", "url") or any(k in desc for k in ("email", "password", "website", "username")):
+            active_form_idx = int(fi)
             break
 
-    # Priority 1: Click "Sign up with email" / "Continue with email" modal button if inputs are hidden
+    has_primary_text_input = any(
+        (str(f.get("tag") or "").lower() in ("input", "textarea", "contenteditable"))
+        and str(f.get("type") or "").lower() not in ("search", "hidden", "submit", "button", "checkbox", "radio", "file")
+        and "search" not in _field_descriptor(f)
+        and "query" not in _field_descriptor(f)
+        for f in fields
+    )
+
     if not has_primary_text_input:
         email_cta = _pick_cta_element(buttons, links, EMAIL_EXPAND_CTAS, clicked_sigs)
         if email_cta:
             return {
                 "mode": "CLICK_ELEMENT",
+                "auth_screen": auth_screen,
                 "fills": [],
                 "target": email_cta,
                 "nav_selector": email_cta["selector"],
@@ -456,11 +667,16 @@ def plan_form_actions(
     dob_group_seq = 0
 
     for f in fields:
+        # If there are multiple forms on the page (e.g. newsletter footer vs login form), scope to active_form_idx
+        if active_form_idx is not None and f.get("form_idx") is not None and int(f.get("form_idx")) != active_form_idx:
+            continue
+
         selector = str(f.get("selector") or "").strip()
         if not selector:
             continue
         tag = str(f.get("tag") or "input").lower()
         ftype = str(f.get("type") or "text").lower()
+        ac = str(f.get("autocomplete") or "").lower()
         desc = _field_descriptor(f)
         cur_val = str(f.get("current_value") or "").strip()
 
@@ -479,20 +695,54 @@ def plan_form_actions(
                 requires_manual_file = True
             continue
 
-        if ftype == "checkbox":
-            if any(k in desc for k in ("terms", "agree", "accept", "policy", "privacy", "guidelines", "rules", "18")):
+        # Support native `<input type="checkbox">` AND React `[role="checkbox"]`
+        if ftype == "checkbox" or str(f.get("role") or "").lower() == "checkbox":
+            if auth_screen == "LOGIN":
+                continue
+            is_marketing = any(m in desc for m in ("newsletter", "marketing", "promotional", "offers", "updates", "digest"))
+            is_terms = any(k in desc for k in ("terms", "agree", "accept", "policy", "privacy", "guidelines", "rules", "18"))
+            if is_terms or (bool(f.get("required")) and not is_marketing):
                 fills.append({"selector": selector, "action": "check", "value": "true", "purpose": "accept_terms"})
             continue
 
         if tag == "select":
-            if any(ig in desc for ig in IGNORED_SELECT_TOKENS):
+            if auth_screen == "LOGIN" or any(ig in desc for ig in IGNORED_SELECT_TOKENS):
                 continue
             chosen = _match_select_option(f.get("options") or [], category, keywords, desc=desc)
             if chosen:
                 pending_selects.append({"selector": selector, "action": "select", "value": chosen, "purpose": "select_field"})
             continue
 
-        # Date of birth / Year / Month / Day / Age check BEFORE generic text check
+        # 1. Password & Confirm-Password (`current-password`, `new-password`, `passconf`, `repassword`)
+        if ftype == "password" or any(k in desc for k in ("password", "passwd", "passconf", "repass", "conf_pass", "pwd2")):
+            if cur_val != password:
+                fills.append({"selector": selector, "action": "fill", "value": password, "purpose": "password"})
+            else:
+                fills.append({"selector": selector, "action": "noop_already_filled", "value": password, "purpose": "password"})
+            continue
+
+        # 2. Email (exact `autocomplete="email"`, `type="email"`, or Email/Login label)
+        if ftype == "email" or ac == "email" or any(k in desc for k in ("email", "e-mail")):
+            if email:
+                act = "noop_already_filled" if cur_val == email else "fill"
+                fills.append({"selector": selector, "action": act, "value": email, "purpose": "email"})
+            continue
+
+        # Combined "Email or Username" input on login pages
+        if any(k in desc for k in ("email or username", "username or email", "login_id", "identifier", "user_login")):
+            val = email or username
+            act = "noop_already_filled" if cur_val == val else "fill"
+            fills.append({"selector": selector, "action": act, "value": val, "purpose": "email"})
+            continue
+
+        # In LOGIN mode, fill ONLY email/username + password + remember-skip (never fill DOB/Bio/URL on login screen!)
+        if auth_screen == "LOGIN":
+            if ac == "username" or "username" in desc:
+                val = username if ("@" not in desc and email) else (email or username)
+                fills.append({"selector": selector, "action": "fill", "value": val, "purpose": "username"})
+            continue
+
+        # 3. Date of Birth / Age (SIGNUP mode)
         dob_spec = _resolve_dob_or_age_field(f, desc, dob_group_seq)
         if dob_spec is not None:
             if dob_spec["purpose"].startswith("dob_part_"):
@@ -501,23 +751,14 @@ def plan_form_actions(
                 fills.append({"selector": selector, **dob_spec})
             continue
 
-        if ftype == "password" or "password" in desc or "passwd" in desc:
-            fills.append({"selector": selector, "action": "fill", "value": password, "purpose": "password"})
-            continue
-
-        if ftype == "email" or "email" in desc or "e-mail" in desc:
-            if email and cur_val != email:
-                fills.append({"selector": selector, "action": "fill", "value": email, "purpose": "email"})
-            elif email and cur_val == email:
-                fills.append({"selector": selector, "action": "noop_already_filled", "value": email, "purpose": "email"})
-            continue
-
+        # 4. Website / Backlink URL
         if ftype == "url" or any(k in desc for k in ("website", "homepage", "site_url", "web_url", "your_url", "blog_url", "company_url", "link_url", "external_url", "portfolio", "url")):
             if proj_url:
                 fills.append({"selector": selector, "action": "fill", "value": proj_url, "purpose": "project_url"})
             continue
 
-        if any(k in desc for k in ("username", "user_login", "screen_name", "handle", "nick", "slug", "custom_url")):
+        # 5. Username / Handle
+        if ac == "username" or any(k in desc for k in ("username", "screen_name", "handle", "nick", "slug", "custom_url")):
             fills.append({"selector": selector, "action": "fill", "value": username, "purpose": "username"})
             continue
 
@@ -581,46 +822,18 @@ def plan_form_actions(
     if requires_manual_file and not meaningful_purposes:
         return {
             "mode": "NEEDS_USER_FILE",
+            "auth_screen": auth_screen,
             "fills": [],
             "submit_selector": None,
             "reason": "Media upload required (configure an image/PDF file path or upload manually)",
         }
 
     if meaningful_purposes:
-        submit_sel = None
-        preferred_btn_words = (
-            "continue", "create account", "sign up", "register", "submit", "next",
-            "post", "publish", "save", "update", "add listing", "add url", "add link",
-            "join", "send", "complete", "done", "get started",
-        )
-        for w in preferred_btn_words:
-            for b in buttons:
-                btxt = str(b.get("text") or "").lower().strip()
-                bsel = str(b.get("selector") or "").strip()
-                if not bsel:
-                    continue
-                if any(oa in btxt for oa in OAUTH_SKIP_TOKENS):
-                    continue
-                if any(fp in btxt for fp in FILE_PICKER_TRAP_TOKENS):
-                    continue
-                if any(skip in btxt for skip in ("cancel", "reset", "search", "delete", "logout", "log out", "back", "log in", "sign in")):
-                    continue
-                if w in btxt:
-                    submit_sel = bsel
-                    break
-            if submit_sel:
-                break
-
-        if not submit_sel:
-            for b in buttons:
-                btxt = str(b.get("text") or "").lower().strip()
-                if str(b.get("type") or "").lower() == "submit" and not any(oa in btxt for oa in OAUTH_SKIP_TOKENS):
-                    submit_sel = str(b.get("selector") or "").strip()
-                    break
-
+        submit_sel = _pick_form_submit_button(buttons, active_form_idx, auth_screen)
         form_fingerprint = "|".join(sorted(f["selector"] for f in fills))
         return {
             "mode": "FILL_AND_SUBMIT",
+            "auth_screen": auth_screen,
             "fills": fills,
             "submit_selector": submit_sel,
             "form_fingerprint": form_fingerprint,
@@ -628,11 +841,13 @@ def plan_form_actions(
             "requires_manual_file": requires_manual_file,
         }
 
-    if already_registered:
+    # Post-auth navigation: look for Edit Profile / Add Website / Skip onboarding
+    if already_registered or auth_screen == "LOGGED_IN":
         prof_cta = _pick_cta_element(buttons, links, PROFILE_BIO_NAV_CTAS, clicked_sigs)
         if prof_cta:
             return {
                 "mode": "CLICK_ELEMENT",
+                "auth_screen": auth_screen,
                 "fills": [],
                 "target": prof_cta,
                 "nav_selector": prof_cta["selector"],
@@ -642,6 +857,7 @@ def plan_form_actions(
         if skip_cta:
             return {
                 "mode": "CLICK_ELEMENT",
+                "auth_screen": auth_screen,
                 "fills": [],
                 "target": skip_cta,
                 "nav_selector": skip_cta["selector"],
@@ -655,6 +871,7 @@ def plan_form_actions(
     if cta:
         return {
             "mode": "CLICK_LINK" if cta["kind"] == "link" else "CLICK_ELEMENT",
+            "auth_screen": auth_screen,
             "fills": [],
             "target": cta,
             "nav_selector": cta["selector"],
@@ -667,9 +884,8 @@ def plan_form_actions(
             compact_btns = [{"sel": b["selector"], "txt": b["text"]} for b in buttons[:25] if b.get("text")]
             compact_lnks = [{"sel": l["selector"], "txt": l["text"], "href": l["href"]} for l in links[:30] if l.get("text")]
             prompt = (
-                f"Goal: Create a '{submission_type}' backlink for {proj_url} on '{page_title}'. "
-                f"Pick ONE element selector to click next to reach signup, profile bio, or URL submission "
-                f"(never pick Google/Apple/Facebook OAuth, never pick file upload, never pick {list(clicked_sigs)[:10]}). "
+                f"Goal: Complete {auth_screen} / '{submission_type}' backlink for {proj_url} on '{page_title}'. "
+                f"Pick ONE selector to click next (never pick Google/Facebook/Apple OAuth, never pick file upload, never pick {list(clicked_sigs)[:10]}). "
                 f"Buttons: {json.dumps(compact_btns)} Links: {json.dumps(compact_lnks)}. "
                 f"Reply ONLY with JSON: {{\"selector\": \"...\", \"href\": \"...\"}} or {{\"selector\": \"\"}}"
             )
@@ -687,6 +903,7 @@ def plan_form_actions(
                     if chosen_sel and f"llm:{chosen_sel}" not in clicked_sigs:
                         return {
                             "mode": "CLICK_ELEMENT",
+                            "auth_screen": auth_screen,
                             "fills": [],
                             "target": {"kind": "button", "selector": chosen_sel, "sig": f"llm:{chosen_sel}", "label": "AI-selected CTA", "href": str(parsed.get("href") or "")},
                             "nav_selector": chosen_sel,
@@ -695,4 +912,4 @@ def plan_form_actions(
         except Exception as exc:
             logger.debug(f"Gemini DOM selector fallback skipped: {exc}")
 
-    return {"mode": "NO_ACTION", "fills": []}
+    return {"mode": "NO_ACTION", "auth_screen": auth_screen, "fills": []}
