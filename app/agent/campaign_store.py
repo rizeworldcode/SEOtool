@@ -170,10 +170,30 @@ def _load_campaign_from_mongo_if_needed(campaign_id: str) -> None:
         logger.debug(f"MongoDB campaign load skipped: {exc}")
 
 
+def _resolve_latest_campaign_id() -> Optional[str]:
+    db = _get_mongo_db()
+    if db is not None:
+        try:
+            doc = db["agent_campaigns"].find_one({}, {"campaign_id": 1}, sort=[("created_at", -1)])
+            if doc and doc.get("campaign_id"):
+                return str(doc["campaign_id"])
+        except Exception:
+            pass
+    with _STORE_LOCK:
+        if _RAM_CAMPAIGNS:
+            return next(reversed(_RAM_CAMPAIGNS))
+    return None
+
+
 def get_agent_campaign(campaign_id: str, include_secrets: bool = False) -> Optional[Dict[str, Any]]:
     """Return full campaign state, live summary counts, and task list."""
     if not campaign_id:
         return None
+    if campaign_id.lower() == "latest":
+        resolved = _resolve_latest_campaign_id()
+        if not resolved:
+            return None
+        campaign_id = resolved
     _load_campaign_from_mongo_if_needed(campaign_id)
 
     # Refresh from MongoDB if configured so multi-worker / external updates stay synced

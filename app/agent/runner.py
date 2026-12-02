@@ -452,26 +452,46 @@ def _run_assisted_system_browser_loop(
 
 
 def run_local_browser_agent(
-    campaign_id: str,
-    server_url: str = "http://127.0.0.1:8501",
+    campaign_id: str = "latest",
+    server_url: str = "https://rizemetricstool.com",
     headless: bool = False,
     skip_gated: bool = False,
     confirm_before_submit: bool = False,
     profile_dir: str = "./data/agent_browser_profile",
 ) -> None:
-    """Entry point for `./dataengine agent run --campaign <ID> --server <URL>`."""
+    """Entry point for `./dataengine agent run [--campaign <ID>] [--server <URL>]`."""
     api = AgentApiClient(server_url)
     worker_id = f"desktop-{os.uname().nodename if hasattr(os, 'uname') else 'local'}"
 
     try:
-        camp = api.get_campaign(campaign_id)
+        camp = api.get_campaign(campaign_id or "latest")
+    except httpx.HTTPStatusError as http_exc:
+        if http_exc.response.status_code == 404:
+            console.print(
+                Panel(
+                    f"[bold yellow]No Active Campaign Found on {server_url}[/bold yellow]\n\n"
+                    "Pehle Web Dashboard par Campaign Queue create karein:\n"
+                    f"  1. Open [bold cyan]{server_url}[/bold cyan] in your browser\n"
+                    "  2. Upload your CSV & filter High-Quality URLs (DA > 40, PA > 40, Spam < 10%)\n"
+                    "  3. Click [bold green]🤖 Start Backlink Agent[/bold green]\n"
+                    "  4. Enter your Project Website URL & click [bold green]🚀 Queue Filtered URLs & Generate Agent Command[/bold green]\n"
+                    "  5. Phir terminal mein yeh exact command run karein:\n"
+                    f"     [bold cyan]./dataengine agent run --server {server_url}[/bold cyan]",
+                    border_style="yellow",
+                )
+            )
+            raise SystemExit(1)
+        console.print(f"[bold red]Server error on {server_url}:[/bold red] {http_exc}")
+        raise SystemExit(1)
     except Exception as exc:
-        console.print(f"[bold red]Could not connect to server {server_url} for campaign {campaign_id}:[/bold red] {exc}")
+        console.print(f"[bold red]Could not connect to server {server_url}:[/bold red] {exc}")
         raise SystemExit(1)
 
     if camp.get("status") == "FAILED" or not camp.get("campaign_id"):
         console.print(f"[bold red]Campaign '{campaign_id}' not found on {server_url}.[/bold red]")
         raise SystemExit(1)
+
+    campaign_id = str(camp["campaign_id"])
 
     summary = camp.get("summary") or {}
     console.print(

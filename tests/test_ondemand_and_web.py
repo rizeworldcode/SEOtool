@@ -860,6 +860,10 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
     assert camp_state["summary"]["completed_total"] == 1
     assert camp_state["summary"]["needs_user_action"] == 1
 
+    code, _, latest_state = handle_web_request("GET", "/api/agent/campaigns/latest")
+    assert code == 200
+    assert latest_state["campaign_id"] == camp_id
+
     # 5. Anti-bot / CAPTCHA gate guard & DOM planner verification
     assert detect_human_verification_gate('<div class="cf-turnstile"></div>', "https://ex.com", "Register")["gated"] is True
     assert detect_human_verification_gate('<div class="g-recaptcha"></div>', "https://ex.com", "Sign Up")["gated"] is True

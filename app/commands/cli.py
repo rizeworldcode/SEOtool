@@ -938,7 +938,7 @@ def launch_web_dashboard(
 
 @agent_app.command("run")
 def agent_run(
-    campaign: str = typer.Option(..., "--campaign", "-c", help="Campaign ID generated on the Web Dashboard"),
+    campaign: str = typer.Option("latest", "--campaign", "-c", help="Campaign ID from Web Dashboard (defaults to 'latest' active campaign)"),
     server: str = typer.Option("https://rizemetricstool.com", "--server", "-s", help="Dashboard server base URL (e.g. https://rizemetricstool.com or http://127.0.0.1:8501)"),
     headless: bool = typer.Option(False, "--headless", help="Run Chromium in headless mode (default opens visible Chrome)"),
     skip_gated: bool = typer.Option(False, "--skip-gated", help="Auto-defer CAPTCHA/OTP gated URLs to NEEDS_USER_ACTION without pausing"),
@@ -959,7 +959,7 @@ def agent_run(
 
 @agent_app.command("status")
 def agent_status(
-    campaign: str = typer.Option(..., "--campaign", "-c", help="Campaign ID to inspect"),
+    campaign: str = typer.Option("latest", "--campaign", "-c", help="Campaign ID to inspect (defaults to 'latest')"),
     server: str = typer.Option("https://rizemetricstool.com", "--server", "-s", help="Dashboard server base URL"),
 ):
     """
