@@ -3404,6 +3404,340 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       line-height: 1.55;
       margin: 0;
     }
+
+    /* Extended Content Inside Authority Overview Card */
+    .overview-extended-content {
+      border-top: 1px solid var(--border-subtle);
+      margin-top: 2.75rem;
+      padding-top: 2.75rem;
+      text-align: left;
+    }
+
+    .overview-intro-note {
+      font-size: 0.98rem;
+      color: var(--text-muted);
+      line-height: 1.75;
+      max-width: 900px;
+      margin: 0 auto 2.75rem;
+      text-align: center;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-subtle);
+      border-radius: 16px;
+      padding: 1.35rem 1.6rem;
+    }
+
+    .overview-block {
+      margin-bottom: 3rem;
+    }
+
+    .overview-block:last-child {
+      margin-bottom: 0;
+    }
+
+    .overview-sub-header {
+      text-align: center;
+      max-width: 820px;
+      margin: 0 auto 1.75rem;
+    }
+
+    .overview-sub-title {
+      font-family: 'Outfit', sans-serif;
+      font-size: clamp(1.32rem, 2.5vw, 1.78rem);
+      font-weight: 800;
+      color: var(--text-main);
+      line-height: 1.25;
+      margin-bottom: 0.65rem;
+      letter-spacing: -0.02em;
+    }
+
+    .overview-sub-desc {
+      font-size: 0.94rem;
+      color: var(--text-soft);
+      line-height: 1.65;
+      margin: 0;
+    }
+
+    .overview-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1.15rem;
+    }
+
+    .overview-mini-card {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-subtle);
+      border-radius: 16px;
+      padding: 1.35rem 1.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+      transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+    }
+
+    .overview-mini-card:hover {
+      transform: translateY(-2px);
+      box-shadow: var(--shadow-hover);
+      border-color: var(--border-light);
+    }
+
+    .overview-mini-icon {
+      width: 42px;
+      height: 42px;
+      border-radius: 12px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(37, 99, 235, 0.1);
+      color: #2563eb;
+      flex-shrink: 0;
+    }
+
+    .overview-mini-icon svg {
+      display: block;
+    }
+
+    .overview-mini-icon.lime {
+      background: rgba(217, 249, 66, 0.38);
+      color: #0f172a;
+    }
+
+    .overview-mini-icon.emerald {
+      background: rgba(16, 185, 129, 0.12);
+      color: #059669;
+    }
+
+    .overview-mini-icon.amber {
+      background: rgba(217, 119, 6, 0.12);
+      color: #b45309;
+    }
+
+    .overview-mini-title {
+      font-family: 'Outfit', sans-serif;
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--text-main);
+      line-height: 1.3;
+      margin: 0;
+    }
+
+    .overview-mini-text {
+      font-size: 0.84rem;
+      color: var(--text-soft);
+      line-height: 1.58;
+      margin: 0;
+    }
+
+    .overview-steps-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1.1rem;
+    }
+
+    .overview-step-card {
+      background: #ffffff;
+      border: 1px solid var(--border-subtle);
+      border-radius: 16px;
+      padding: 1.35rem 1.2rem;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      transition: transform 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .overview-step-card:hover {
+      transform: translateY(-2px);
+      box-shadow: var(--shadow-hover);
+      border-color: var(--border-light);
+    }
+
+    .overview-step-badge {
+      display: inline-block;
+      background: var(--nav-dark);
+      color: var(--accent-lime);
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.7rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      padding: 0.25rem 0.65rem;
+      border-radius: 9999px;
+      margin-bottom: 0.75rem;
+    }
+
+    .overview-step-title {
+      font-family: 'Outfit', sans-serif;
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--text-main);
+      margin-bottom: 0.35rem;
+    }
+
+    .overview-step-desc {
+      font-size: 0.84rem;
+      color: var(--text-soft);
+      line-height: 1.55;
+      margin: 0;
+    }
+
+    .overview-why-panel {
+      background: linear-gradient(135deg, rgba(217, 249, 66, 0.16) 0%, rgba(248, 250, 252, 0.95) 100%);
+      border: 1px solid var(--border-subtle);
+      border-radius: 18px;
+      padding: 2rem 1.75rem;
+      text-align: center;
+    }
+
+    .overview-pill-list {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 0.65rem;
+      margin-top: 1.35rem;
+    }
+
+    .overview-check-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      background: #ffffff;
+      border: 1px solid var(--border-light);
+      border-radius: 9999px;
+      padding: 0.48rem 0.95rem;
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--text-main);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+
+    .overview-check-pill span.check-dot {
+      color: #059669;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .overview-faq-list {
+      max-width: 920px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+
+    .overview-faq-item {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      overflow: hidden;
+      transition: border-color 0.2s ease, background 0.2s ease;
+    }
+
+    .overview-faq-item[open] {
+      background: #ffffff;
+      border-color: var(--border-light);
+      box-shadow: var(--shadow-card);
+    }
+
+    .overview-faq-q {
+      list-style: none;
+      cursor: pointer;
+      padding: 1.05rem 1.25rem;
+      font-family: 'Outfit', sans-serif;
+      font-size: 0.98rem;
+      font-weight: 700;
+      color: var(--text-main);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      user-select: none;
+    }
+
+    .overview-faq-q::-webkit-details-marker {
+      display: none;
+    }
+
+    .overview-faq-q::after {
+      content: "+";
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 1.15rem;
+      font-weight: 700;
+      color: var(--text-soft);
+      flex-shrink: 0;
+      transition: transform 0.2s ease;
+    }
+
+    .overview-faq-item[open] .overview-faq-q::after {
+      content: "−";
+      color: var(--primary);
+    }
+
+    .overview-faq-a {
+      padding: 0 1.25rem 1.1rem;
+      font-size: 0.88rem;
+      color: var(--text-muted);
+      line-height: 1.65;
+      border-top: 1px solid var(--border-subtle);
+      padding-top: 0.85rem;
+    }
+
+    .overview-cta-banner {
+      background: var(--nav-dark);
+      color: #ffffff;
+      border-radius: 18px;
+      padding: 1.85rem 2.15rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1.5rem;
+      flex-wrap: wrap;
+      text-align: left;
+    }
+
+    .overview-cta-title {
+      font-family: 'Outfit', sans-serif;
+      font-size: clamp(1.2rem, 2.2vw, 1.5rem);
+      font-weight: 800;
+      color: #ffffff;
+      margin: 0 0 0.35rem;
+      line-height: 1.25;
+    }
+
+    .overview-cta-desc {
+      font-size: 0.9rem;
+      color: #cbd5e1;
+      margin: 0;
+      line-height: 1.55;
+    }
+
+    .overview-cta-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      background: var(--accent-lime);
+      color: #0f172a;
+      font-family: 'Outfit', sans-serif;
+      font-size: 0.92rem;
+      font-weight: 800;
+      padding: 0.8rem 1.55rem;
+      border-radius: 9999px;
+      text-decoration: none;
+      white-space: nowrap;
+      transition: background 0.2s ease, transform 0.15s ease;
+    }
+
+    .overview-cta-btn:hover {
+      background: var(--accent-lime-hover);
+      transform: translateY(-1px);
+    }
+
+    @media (max-width: 960px) {
+      .overview-grid-3 {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .overview-steps-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
     /* =========================================================================
      BULLETPROOF CONSOLIDATED RESPONSIVE OVERRIDE (MOBILE & TABLET)
      Placed at the absolute end of <style> so it overrides all base rules cleanly
@@ -4119,6 +4453,26 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
     .authority-feature-highlights {
       grid-template-columns: 1fr !important;
+    }
+    .overview-extended-content {
+      margin-top: 2rem !important;
+      padding-top: 2rem !important;
+    }
+    .overview-grid-3,
+    .overview-steps-grid {
+      grid-template-columns: 1fr !important;
+    }
+    .overview-why-panel {
+      padding: 1.5rem 1.1rem !important;
+    }
+    .overview-cta-banner {
+      padding: 1.5rem 1.25rem !important;
+      flex-direction: column !important;
+      align-items: flex-start !important;
+    }
+    .overview-cta-btn {
+      width: 100% !important;
+      justify-content: center !important;
     }
     .footer-cta-card {
       padding: 1.35rem 1.25rem;
@@ -5064,6 +5418,258 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <h4 class="highlight-title">No Sign-Up or Login</h4>
               <p class="highlight-sub">100% free with no registration required &mdash; analyze any web domain directly in your browser.</p>
             </div>
+          </div>
+        </div>
+
+        <!-- Extended RizeMetrics Guide Content Inside Same Card -->
+        <div class="overview-extended-content">
+          <p class="overview-intro-note">
+            RizeMetrics is a free website authority checker for reviewing Domain Authority (DA), Page Authority (PA), and spam-related signals. Use our DA PA Checker to compare websites, explore available SEO metrics, and support your backlink research. If you're looking for an Unlimited DA PA Checker or an online Page Authority Checker, RizeMetrics offers a convenient way to review URLs without signing up or logging in. These authority checks can support a broader website audit, while they are not a replacement for a full technical audit or traffic-estimation service.
+          </p>
+
+          <!-- Explore Tools Section -->
+          <div class="overview-block">
+            <div class="overview-sub-header">
+              <h3 class="overview-sub-title">Explore Website Authority, Backlinks and Spam Audit</h3>
+              <p class="overview-sub-desc">
+                Use the tools and analysis options available in RizeMetrics to get a clearer view of websites as you research, compare pages, and plan SEO work.
+              </p>
+            </div>
+            <div class="overview-grid-3">
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Domain Authority and Page Authority Checker</h4>
+                <p class="overview-mini-text">Explore domain and page authority metrics with a free Domain Authority Checker and Page Authority Checker to compare websites and pages during SEO research.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon emerald">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Backlink Analysis</h4>
+                <p class="overview-mini-text">Review backlink-related data and investigate websites as part of your backlink research and competitor analysis workflow.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon amber">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Spam Audit</h4>
+                <p class="overview-mini-text">Use the Spam Score Checker to review spam-related signals and consider them alongside relevance, content, and other website quality indicators.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon lime">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Bulk URL Analysis</h4>
+                <p class="overview-mini-text">Check multiple website addresses in one workflow with a bulk DA PA checker approach, making URL comparisons more convenient.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Live Mini-Crawler</h4>
+                <p class="overview-mini-text">Explore internal pages with the Live Mini-Crawler and the crawl-depth options available in the RizeMetrics checker.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon emerald">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Wayback CDX History</h4>
+                <p class="overview-mini-text">Look into historical website records through Wayback CDX History to add context to your website research.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon amber">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Export Your Results</h4>
+                <p class="overview-mini-text">Export supported analysis results to make it easier to revisit and organize findings for your SEO work.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon lime">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Free and Easy to Access</h4>
+                <p class="overview-mini-text">Get started without a sign-up or login. Use RizeMetrics as a straightforward Website SEO Metrics Tool.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+                </div>
+                <h4 class="overview-mini-title">SEO Metrics in One Place</h4>
+                <p class="overview-mini-text">Bring authority checks and other available website insights together to support your SEO analysis and comparisons.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- How to Use RizeMetrics -->
+          <div class="overview-block">
+            <div class="overview-sub-header">
+              <h3 class="overview-sub-title">How to Use RizeMetrics</h3>
+              <p class="overview-sub-desc">
+                Checking website authority is straightforward. Follow these steps to start your analysis.
+              </p>
+            </div>
+            <div class="overview-steps-grid">
+              <div class="overview-step-card">
+                <span class="overview-step-badge">STEP 01</span>
+                <h4 class="overview-step-title">Enter your URL</h4>
+                <p class="overview-step-desc">Paste a domain or page URL into the checker input.</p>
+              </div>
+              <div class="overview-step-card">
+                <span class="overview-step-badge">STEP 02</span>
+                <h4 class="overview-step-title">Start the check</h4>
+                <p class="overview-step-desc">Click Analyze Authority to begin your website metrics review.</p>
+              </div>
+              <div class="overview-step-card">
+                <span class="overview-step-badge">STEP 03</span>
+                <h4 class="overview-step-title">Review the results</h4>
+                <p class="overview-step-desc">Explore the DA, PA, spam signals, and other available data.</p>
+              </div>
+              <div class="overview-step-card">
+                <span class="overview-step-badge">STEP 04</span>
+                <h4 class="overview-step-title">Compare and explore</h4>
+                <p class="overview-step-desc">Use the results as part of your website and SEO research.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Why Use RizeMetrics -->
+          <div class="overview-block">
+            <div class="overview-why-panel">
+              <h3 class="overview-sub-title">Why Use RizeMetrics?</h3>
+              <p class="overview-sub-desc" style="max-width: 760px; margin: 0 auto;">
+                SEO research often involves checking different websites and comparing several signals. RizeMetrics brings supported website authority and analysis options together in one place to help make that process simpler.
+              </p>
+              <div class="overview-pill-list">
+                <span class="overview-check-pill"><span class="check-dot"><svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></span> Free checker access</span>
+                <span class="overview-check-pill"><span class="check-dot"><svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></span> No sign-up required</span>
+                <span class="overview-check-pill"><span class="check-dot"><svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></span> No login required</span>
+                <span class="overview-check-pill"><span class="check-dot"><svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></span> Multiple URL workflow</span>
+                <span class="overview-check-pill"><span class="check-dot"><svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></span> Convenient SEO research</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Key Features of our Bulk DA PA Checker -->
+          <div class="overview-block">
+            <div class="overview-sub-header">
+              <h3 class="overview-sub-title">Key Features of our Bulk DA PA Checker</h3>
+              <p class="overview-sub-desc">
+                If you're checking your own website, comparing competitors, or looking into potential backlink opportunities, RizeMetrics gives you a convenient place to review website authority and SEO metrics. Use the free DA PA Checker to explore available metrics and analyze multiple URLs as part of your research&mdash;without making the process unnecessarily complicated.
+              </p>
+            </div>
+            <div class="overview-grid-3">
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon emerald">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Simple to Use</h4>
+                <p class="overview-mini-text">Enter the URLs you want to review and start checking. The straightforward interface makes website authority research easy to get started with, even if you're new to SEO metrics.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Accurate Metrics</h4>
+                <p class="overview-mini-text">Review Domain Authority and Page Authority values to compare websites and pages. Treat these third-party metrics as useful research references alongside content, relevance, and other signals.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon lime">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Bulk DA PA Checking</h4>
+                <p class="overview-mini-text">Check multiple URLs in one workflow rather than opening websites one at a time. If you're looking for a bulk DA PA checker free workflow, this can make competitor comparisons and website research more convenient.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon amber">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Spam Score Review</h4>
+                <p class="overview-mini-text">Review spam-related signals as another part of your website evaluation. Consider these indicators with backlink quality, content, and site relevance before making decisions.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Live Mini-Crawler</h4>
+                <p class="overview-mini-text">Use the Live Mini-Crawler and available crawl-depth settings to explore internal pages and get additional context while reviewing a website.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon emerald">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Wayback CDX History</h4>
+                <p class="overview-mini-text">Explore historical archive information as part of your website research to add context when reviewing a domain.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon amber">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Export Your Results</h4>
+                <p class="overview-mini-text">Save supported analysis results for further review, comparisons, or record keeping when you need to revisit your research.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon lime">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.74-8z"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Free to Use, Check Metrics at Once</h4>
+                <p class="overview-mini-text">Start using the checker without signing up or logging in and review multiple URLs in your workflow. Check the live tool for current availability and limits before describing checks as unlimited.</p>
+              </div>
+              <div class="overview-mini-card">
+                <div class="overview-mini-icon">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                </div>
+                <h4 class="overview-mini-title">Website SEO Metrics in One Place</h4>
+                <p class="overview-mini-text">Explore supported website authority and SEO insights in one place, making RizeMetrics a practical Website SEO Metrics Tool and SEO Metrics Checker for everyday website research.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Frequently Asked Questions -->
+          <div class="overview-block">
+            <div class="overview-sub-header">
+              <h3 class="overview-sub-title">Frequently Asked Questions</h3>
+            </div>
+            <div class="overview-faq-list">
+              <details class="overview-faq-item" open>
+                <summary class="overview-faq-q">What is Domain Authority (DA)?</summary>
+                <div class="overview-faq-a">Domain Authority is a third-party comparative metric designed to estimate a domain's ranking potential. It is not a Google ranking factor and should be considered alongside other SEO signals.</div>
+              </details>
+              <details class="overview-faq-item">
+                <summary class="overview-faq-q">What is Page Authority (PA)?</summary>
+                <div class="overview-faq-a">Page Authority is a third-party score used to estimate the comparative ranking potential of an individual page. It is best treated as one research signal, not a guarantee of ranking.</div>
+              </details>
+              <details class="overview-faq-item">
+                <summary class="overview-faq-q">Why should I check Spam Score?</summary>
+                <div class="overview-faq-a">Spam-related metrics may help flag areas worth investigating. Review them with backlink quality, content, topical relevance, and your wider SEO assessment.</div>
+              </details>
+              <details class="overview-faq-item">
+                <summary class="overview-faq-q">Can I use RizeMetrics to check multiple URLs?</summary>
+                <div class="overview-faq-a">The tool interface supports URL analysis workflows. Check the live interface for current input and feature availability.</div>
+              </details>
+              <details class="overview-faq-item">
+                <summary class="overview-faq-q">Is RizeMetrics free to use?</summary>
+                <div class="overview-faq-a">RizeMetrics offers a free checker experience. Visit the tool to see currently available features and any usage conditions.</div>
+              </details>
+              <details class="overview-faq-item">
+                <summary class="overview-faq-q">Does Domain Authority guarantee Google rankings?</summary>
+                <div class="overview-faq-a">No. DA and PA are third-party metrics, not Google scores. Rankings depend on many factors and neither score guarantees search performance.</div>
+              </details>
+              <details class="overview-faq-item">
+                <summary class="overview-faq-q">Is this a free website analytics checker?</summary>
+                <div class="overview-faq-a">RizeMetrics is primarily an authority and SEO-metrics checker. It provides the metrics and features shown in the tool, rather than a full analytics platform such as visitor and engagement reporting.</div>
+              </details>
+            </div>
+          </div>
+
+          <!-- Bottom CTA Banner -->
+          <div class="overview-cta-banner">
+            <div>
+              <h3 class="overview-cta-title">Check Website Authority and SEO Metrics</h3>
+              <p class="overview-cta-desc">Explore your website metrics and continue your SEO research with RizeMetrics.</p>
+            </div>
+            <a href="https://rizemetricstool.com/" class="overview-cta-btn">Analyze Authority &rarr;</a>
           </div>
         </div>
       </div>
