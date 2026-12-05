@@ -7340,6 +7340,7 @@ def handle_web_request(
                 ("/beginners-guide", "weekly", "0.8"),
                 ("/how-to-guides", "weekly", "0.8"),
                 ("/blog", "weekly", "0.8"),
+                ("/blog/free-da-pa-checker-online-for-websites", "weekly", "0.8"),
                 ("/about", "monthly", "0.7"),
                 ("/contact", "monthly", "0.7"),
                 ("/sitemap", "monthly", "0.6"),
@@ -7384,6 +7385,27 @@ def handle_web_request(
             if os.path.exists(logo_file):
                 with open(logo_file, "rb") as lf:
                     return int(HTTPStatus.OK), "image/png", lf.read()
+
+        if path.startswith("/images/"):
+            img_name = path[len("/images/"):]
+            if img_name and re.fullmatch(r"[a-zA-Z0-9._-]+", img_name):
+                web_dir = os.path.dirname(__file__)
+                candidate_paths = [
+                    os.path.join(web_dir, "blogs", "images", img_name),
+                    os.path.join(web_dir, "images", img_name),
+                ]
+                img_file = next((p for p in candidate_paths if os.path.isfile(p)), None)
+                if img_file:
+                    ext = os.path.splitext(img_name)[1].lower()
+                    mime_map = {
+                        ".webp": "image/webp",
+                        ".png": "image/png",
+                        ".jpg": "image/jpeg",
+                        ".jpeg": "image/jpeg",
+                    }
+                    mime_type = mime_map.get(ext, "application/octet-stream")
+                    with open(img_file, "rb") as imf:
+                        return int(HTTPStatus.OK), mime_type, imf.read()
 
         if path == "/api/health":
             deep_check = (query.get("deep") or ["false"])[0].lower() in ("true", "1", "yes")

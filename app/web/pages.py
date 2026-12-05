@@ -483,6 +483,256 @@ def _get_page_styles() -> str:
       margin: 1.5rem 0;
     }
 
+    /* Blog Listing Cards & Blog Post Detail Styles */
+    .blog-post-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+      gap: 1.75rem;
+      margin: 1.5rem 0 2.5rem;
+    }
+
+    .blog-card {
+      display: flex;
+      flex-direction: column;
+      background: #ffffff;
+      border: 1px solid var(--border-subtle);
+      border-radius: 20px;
+      overflow: hidden;
+      text-decoration: none;
+      color: inherit;
+      box-shadow: var(--shadow-card);
+      transition: transform 0.22s ease, box-shadow 0.22s ease, border-color 0.22s ease;
+    }
+
+    .blog-card:hover {
+      transform: translateY(-4px);
+      box-shadow: var(--shadow-hover);
+      border-color: var(--border-light);
+    }
+
+    .blog-card-thumb {
+      width: 100%;
+      background: #f4fce3;
+      border-bottom: 1px solid var(--border-subtle);
+      overflow: hidden;
+      aspect-ratio: 4 / 3;
+    }
+
+    .blog-card-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+      transition: transform 0.3s ease;
+    }
+
+    .blog-card:hover .blog-card-thumb img {
+      transform: scale(1.03);
+    }
+
+    .blog-card-body {
+      padding: 1.5rem 1.6rem 1.65rem;
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+    }
+
+    .blog-card-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+      margin-bottom: 0.85rem;
+    }
+
+    .blog-card-date {
+      font-size: 0.78rem;
+      color: var(--text-soft);
+      font-weight: 600;
+    }
+
+    .blog-card-title {
+      font-family: 'Outfit', sans-serif;
+      font-size: 1.32rem;
+      font-weight: 800;
+      color: var(--text-main);
+      line-height: 1.28;
+      margin: 0 0 0.7rem;
+      letter-spacing: -0.015em;
+    }
+
+    .blog-card-desc {
+      font-size: 0.92rem;
+      color: var(--text-muted);
+      line-height: 1.62;
+      margin: 0 0 1.25rem;
+      flex: 1;
+    }
+
+    .blog-card-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      font-size: 0.88rem;
+      font-weight: 700;
+      color: var(--primary);
+    }
+
+    .blog-article {
+      max-width: 860px;
+      margin: 0 auto;
+    }
+
+    .blog-breadcrumb {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      font-size: 0.86rem;
+      font-weight: 700;
+      color: var(--primary);
+      text-decoration: none;
+      margin-bottom: 1.35rem;
+      padding: 0.4rem 0.85rem;
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      border-radius: 9999px;
+    }
+
+    .blog-breadcrumb:hover {
+      background: #dbeafe;
+    }
+
+    .blog-article-meta {
+      display: flex;
+      align-items: center;
+      gap: 0.85rem;
+      flex-wrap: wrap;
+      margin-bottom: 1.5rem;
+      font-size: 0.84rem;
+      color: var(--text-soft);
+      font-weight: 600;
+    }
+
+    .blog-featured-figure {
+      margin: 0 0 2.25rem;
+      border-radius: 18px;
+      overflow: hidden;
+      border: 1px solid var(--border-subtle);
+      box-shadow: var(--shadow-card);
+      background: #f8fafc;
+    }
+
+    .blog-featured-figure img {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    .blog-article h2 {
+      font-family: 'Outfit', sans-serif;
+      font-size: clamp(1.38rem, 2.5vw, 1.72rem);
+      font-weight: 800;
+      color: var(--text-main);
+      margin: 2.35rem 0 0.9rem;
+      padding-bottom: 0.55rem;
+      border-bottom: 2px solid var(--border-subtle);
+      letter-spacing: -0.02em;
+      line-height: 1.28;
+    }
+
+    .blog-article h3 {
+      font-family: 'Outfit', sans-serif;
+      font-size: 1.16rem;
+      font-weight: 700;
+      color: var(--text-main);
+      margin: 1.6rem 0 0.6rem;
+      line-height: 1.35;
+    }
+
+    .blog-article p {
+      color: var(--text-muted);
+      font-size: 1.01rem;
+      line-height: 1.78;
+      margin-bottom: 1.15rem;
+    }
+
+    .blog-article ul,
+    .blog-article ol {
+      margin: 0.85rem 0 1.35rem 1.5rem;
+      color: var(--text-muted);
+      font-size: 0.99rem;
+      line-height: 1.75;
+    }
+
+    .blog-article li {
+      margin-bottom: 0.55rem;
+      padding-left: 0.25rem;
+    }
+
+    .blog-article a.inline-link {
+      color: var(--primary);
+      font-weight: 700;
+      text-decoration: underline;
+    }
+
+    .blog-cta-box {
+      margin-top: 2.5rem;
+      background: var(--nav-dark);
+      color: #ffffff;
+      border-radius: 18px;
+      padding: 1.85rem 2rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1.25rem;
+      flex-wrap: wrap;
+    }
+
+    .blog-cta-box h3 {
+      color: #ffffff;
+      margin: 0 0 0.35rem;
+      font-size: 1.3rem;
+    }
+
+    .blog-cta-box p {
+      color: #cbd5e1;
+      margin: 0;
+      font-size: 0.92rem;
+    }
+
+    .blog-cta-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      background: var(--accent-lime);
+      color: #0f172a;
+      font-family: 'Outfit', sans-serif;
+      font-weight: 800;
+      font-size: 0.92rem;
+      padding: 0.8rem 1.5rem;
+      border-radius: 9999px;
+      text-decoration: none;
+      white-space: nowrap;
+    }
+
+    .blog-cta-btn:hover {
+      background: var(--accent-lime-hover);
+    }
+
+    @media (max-width: 640px) {
+      .blog-post-grid {
+        grid-template-columns: 1fr;
+      }
+      .blog-cta-box {
+        padding: 1.4rem 1.25rem;
+      }
+      .blog-cta-btn {
+        width: 100%;
+        justify-content: center;
+      }
+    }
+
     /* Footer Styling matching Lime Theme */
     .site-footer {
       width: 100%;
@@ -1021,14 +1271,21 @@ def render_page(
     body_html: str,
     active_nav: str = "",
     canonical_path: str = "/",
+    og_type: str = "website",
+    og_image: str = "",
 ) -> str:
     """Render a complete standalone HTML page adhering to the signature RizeMetrics theme."""
     styles = _get_page_styles()
     footer = _get_page_footer_html()
     base_url = os.environ.get("SITE_BASE_URL", "https://rizemetricstool.com").rstrip("/")
     canonical_url = f"{base_url}{canonical_path if canonical_path.startswith('/') else '/' + canonical_path}"
+    resolved_og_image = (
+        f"{base_url}{og_image}" if og_image.startswith("/") else (og_image or f"{base_url}/")
+    )
     safe_title = html.escape(title)
     safe_subtitle = html.escape(subtitle)
+    safe_og_type = html.escape(og_type or "website")
+    safe_og_image = html.escape(resolved_og_image)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1047,21 +1304,21 @@ def render_page(
   <link rel="canonical" href="{canonical_url}">
 
   <!-- Open Graph Meta Tags (Facebook, LinkedIn, etc.) -->
-  <meta property="og:type" content="website">
+  <meta property="og:type" content="{safe_og_type}">
   <meta property="og:title" content="{safe_title} — RizeMetrics - Unlimited Domain &amp; Page Authority Checker">
   <meta property="og:description" content="{safe_subtitle}">
   <meta property="og:url" content="{canonical_url}">
   <meta property="og:site_name" content="RizeMetrics">
   <meta property="og:locale" content="en_US">
-  <meta property="og:image" content="https://rizemetricstool.com/">
-  <meta property="og:image:alt" content="RizeMetrics Free Domain Authority and Page Authority Checker">
+  <meta property="og:image" content="{safe_og_image}">
+  <meta property="og:image:alt" content="{safe_title}">
 
   <!-- Twitter Card Meta Tags -->
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="{safe_title} — RizeMetrics - Unlimited Domain &amp; Page Authority Checker">
   <meta name="twitter:description" content="{safe_subtitle}">
-  <meta name="twitter:image" content="https://rizemetricstool.com/">
-  <meta name="twitter:image:alt" content="RizeMetrics Free DA PA Checker">
+  <meta name="twitter:image" content="{safe_og_image}">
+  <meta name="twitter:image:alt" content="{safe_title}">
 
   <!-- Optional SEO Metadata -->
   <meta name="application-name" content="RizeMetrics">
@@ -1154,7 +1411,29 @@ FOOTER_PAGES: Dict[str, Dict[str, Any]] = {
         "active_nav": "resources",
         "body": """
         <div class="content-section">
-          <h2 class="section-title">Latest Algorithmic Research & Engineering Posts</h2>
+          <h2 class="section-title">Latest Blog Articles</h2>
+          <p class="prose-text">Explore practical SEO guides, website authority tutorials, and technical insights to evaluate Domain Authority, Page Authority, and Spam Score effectively.</p>
+
+          <div class="blog-post-grid">
+            <a href="/blog/free-da-pa-checker-online-for-websites" class="blog-card">
+              <div class="blog-card-thumb">
+                <img src="/images/free-da-pa-checker-online-for-websites.webp" alt="Free DA PA Checker Online for Websites" loading="eager" />
+              </div>
+              <div class="blog-card-body">
+                <div class="blog-card-meta">
+                  <span class="tag-badge tag-green">SEO Authority Guide</span>
+                  <span class="blog-card-date">December 2026 &bull; 6 min read</span>
+                </div>
+                <h3 class="blog-card-title">Free DA PA Checker Online for Websites</h3>
+                <p class="blog-card-desc">Understanding how strong your domain and individual pages are can help you make better SEO decisions. Learn how to check Domain Authority (DA), Page Authority (PA), and Spam Score online for free.</p>
+                <span class="blog-card-cta">Read Full Article &rarr;</span>
+              </div>
+            </a>
+          </div>
+        </div>
+
+        <div class="content-section">
+          <h2 class="section-title">Algorithmic Research &amp; Engineering Notes</h2>
           <p class="prose-text">Explore technical breakdowns of how modern search engines and independent authority systems measure domain strength, harmonic page authority, and synthetic backlink dilution.</p>
           
           <div class="feature-grid-3">
@@ -1185,6 +1464,176 @@ FOOTER_PAGES: Dict[str, Dict[str, Any]] = {
           <h3 class="section-title">Core Principles of Authority Modeling</h3>
           <p class="prose-text">Unlike legacy SEO tools that rely on outdated linear backlink tallies, RizeMetrics evaluates full directed topological graphs. Each node's stationary probability is computed through stochastic Markov power iterations until convergence (&epsilon; &lt; 10<sup>-9</sup>).</p>
         </div>
+        """,
+    },
+
+    "/blog/free-da-pa-checker-online-for-websites": {
+        "category": "SEO AUTHORITY GUIDE",
+        "title": "Free DA PA Checker Online for Websites",
+        "subtitle": "Understanding how strong your domain and individual pages are can help you make better decisions when improving your website with a Free DA PA Checker Online for Websites.",
+        "active_nav": "resources",
+        "og_type": "article",
+        "og_image": "/images/free-da-pa-checker-online-for-websites.webp",
+        "body": """
+        <article class="blog-article">
+          <a href="/blog" class="blog-breadcrumb">&larr; Back to All Blog Posts</a>
+
+          <div class="blog-article-meta">
+            <span class="tag-badge tag-green">Website Authority</span>
+            <span>Published: December 2026</span>
+            <span>&bull;</span>
+            <span>6 min read</span>
+            <span>&bull;</span>
+            <span>By RizeMetrics Editorial</span>
+          </div>
+
+          <figure class="blog-featured-figure">
+            <img src="/images/free-da-pa-checker-online-for-websites.webp" alt="Free DA PA Checker Online for Websites - Check Domain Authority, Page Authority and Get SEO Insights" />
+          </figure>
+
+          <p>When working on a website, it's easy to focus only on traffic, rankings, and content. But there's another side of SEO worth paying attention to: website authority. Understanding how strong your domain and individual pages are can help you make better decisions when improving your website.</p>
+          <p>That's where a Free DA PA Checker Online for Websites becomes useful. Instead of guessing how your website is performing, you can check its Domain Authority (DA), Page Authority (PA), and Spam Score to get a clearer picture of its overall SEO profile.</p>
+          <p>With RizeMetrics, you can check website authority and review important SEO metrics without creating an account or going through a complicated setup. Simply enter your website URL and start analyzing.</p>
+
+          <h2>Why Should You Check Your Website's DA and PA?</h2>
+          <p>Building a website takes time, and seeing how it performs can help you understand where to focus your efforts. Domain Authority and Page Authority are two useful metrics that provide an additional perspective on your website.</p>
+          <p>Domain Authority gives an estimate of how competitive a domain may be in search results, while Page Authority focuses on the strength of an individual page.</p>
+          <p>Checking these metrics can help you:</p>
+          <ul>
+            <li>Understand your website's current authority profile.</li>
+            <li>Compare your website with competitors.</li>
+            <li>Review individual page strength.</li>
+            <li>Identify areas that may need improvement.</li>
+            <li>Make more informed SEO decisions.</li>
+          </ul>
+          <p>These scores are not direct Google ranking factors, but they can be useful reference points when evaluating your website.</p>
+
+          <h2>What Is a Domain Authority Checker?</h2>
+          <p>A Domain Authority Checker is an SEO tool that helps you review the authority score associated with a website's domain.</p>
+          <p>For example, if you own a blog, business website, or online store, checking its DA can give you an idea of how its domain compares with other websites.</p>
+          <p>Many website owners use a domain authority checker when researching competitors, evaluating potential backlink opportunities, or monitoring changes in their SEO profile.</p>
+          <p>It's important to remember that Domain Authority is a third-party metric, not a score provided by Google. Different SEO platforms may calculate authority differently.</p>
+
+          <h2>How to Measure Domain Trust and Website Credibility</h2>
+          <p>A website's credibility isn't determined by one number. Its backlink profile, content quality, website history, and overall SEO condition can all provide useful information.</p>
+          <p>If you want to Measure Domain Trust, start by looking beyond the authority score.</p>
+          <p>Here are a few things worth reviewing:</p>
+          <ul>
+            <li><strong>Backlink quality:</strong> Check whether your website receives links from relevant and trustworthy sources.</li>
+            <li><strong>Spam signals:</strong> Review suspicious patterns that may affect the quality of your backlink profile.</li>
+            <li><strong>Content quality:</strong> Make sure your pages provide useful and relevant information.</li>
+            <li><strong>Website consistency:</strong> Keep your website updated and maintain a clear structure.</li>
+            <li><strong>Authority metrics:</strong> Use DA and PA as supporting indicators when evaluating your website.</li>
+          </ul>
+          <p>A good Domain Credibility Checker can help you review some of these signals, but no automated score can completely measure whether a website is trustworthy.</p>
+
+          <h2>What Is Page Authority and Why Does It Matter?</h2>
+          <p>Domain Authority looks at the domain as a whole, whereas Page Authority focuses on an individual URL.</p>
+          <p>For example, your homepage might have a different PA score from a blog post or service page. This is normal because different pages can have different backlink profiles and levels of authority.</p>
+          <p>A Page Authority Checker Free Online can help you understand how individual pages compare and which URLs may deserve more attention.</p>
+          <p>If you're working on a blog or managing multiple website pages, checking PA can be useful when reviewing content performance and planning future SEO improvements.</p>
+
+          <h3>Check Page Authority Score for Individual URLs</h3>
+          <p>Sometimes, a website has a reasonably strong domain but certain pages receive very little attention. Checking individual URLs can help you understand these differences.</p>
+          <p>A Page Authority Test can be useful when:</p>
+          <ul>
+            <li>Comparing two blog posts.</li>
+            <li>Reviewing important landing pages.</li>
+            <li>Evaluating pages before building backlinks.</li>
+            <li>Monitoring changes after improving content.</li>
+            <li>Identifying pages that may need more internal links.</li>
+          </ul>
+          <p>Remember, a higher PA score doesn't automatically mean a page will rank higher on Google. Content relevance, search intent, competition, and many other factors matter.</p>
+
+          <h2>How to Check Your Domain Quality Score</h2>
+          <p>If you've ever wondered, &ldquo;How good is my domain?&rdquo;, looking at a few SEO indicators can help you find an answer.</p>
+          <p>A Domain Quality Score Checker can provide useful information about your domain's authority and other available quality signals.</p>
+          <p>When reviewing your domain, consider these questions:</p>
+          <ul>
+            <li>Does your website have relevant backlinks?</li>
+            <li>Are there unusual or suspicious backlink patterns?</li>
+            <li>Are your important pages properly connected?</li>
+            <li>Is your content useful to visitors?</li>
+            <li>Are your website's authority metrics improving over time?</li>
+          </ul>
+          <p>You can also use a URL Quality Score Checker when you want to review a specific page rather than the entire domain.</p>
+          <p>The goal isn't simply to achieve a higher score. It's to understand your website's current condition and identify what you can improve.</p>
+
+          <h2>How to Check Website Credibility Online Before Making SEO Decisions</h2>
+          <p>Before building backlinks, publishing guest posts, or comparing competitors, it's worth checking the website you're dealing with.</p>
+          <p>When you Check Website Credibility Online, don't rely entirely on the DA number. A domain with a high authority score may still have irrelevant content or an unnatural backlink profile.</p>
+          <p>Look at several indicators together:</p>
+          <ol>
+            <li>Review the domain's authority metrics.</li>
+            <li>Check its Page Authority for important URLs.</li>
+            <li>Examine its backlink profile.</li>
+            <li>Look for possible spam signals.</li>
+            <li>Review the website's content and relevance.</li>
+          </ol>
+          <p>Using a Website Quality Metrics Tool makes it easier to bring important SEO information together instead of checking every metric separately.</p>
+
+          <h2>Check Website Authority Score and Domain Strength</h2>
+          <p>Your website's authority can be useful when comparing your SEO progress with other websites in your industry.</p>
+          <p>If you want to Check Website Authority Score, start with your domain and then compare it with a few relevant competitors.</p>
+          <p>You can also Check Domain Strength Online to understand how your website's authority indicators compare with other domains.</p>
+          <p>For a more useful comparison, try to choose websites that operate in a similar niche. Comparing a small personal blog with a large international publication may not give you meaningful results.</p>
+          <p>Rather than focusing only on the highest score, pay attention to the overall backlink quality, relevance, and consistency of each website.</p>
+
+          <h2>How to Check My Domain Score Using RizeMetrics</h2>
+          <p>Checking your website's SEO metrics doesn't need to be complicated. RizeMetrics makes it easier to review important authority information in one place.</p>
+          <p>Here's how to get started:</p>
+          <ol>
+            <li>Open the RizeMetrics website.</li>
+            <li>Enter your domain or website URL in the checker.</li>
+            <li>Select the analysis option.</li>
+            <li>Let the tool process the submitted URL.</li>
+            <li>Review the available DA, PA, and Spam Score information.</li>
+          </ol>
+          <p>You can use the results to Check My Domain Score, review individual URLs, and understand some of the important indicators associated with your website.</p>
+          <p>RizeMetrics also provides options for analyzing multiple URLs, making it useful when you want to review more than one page without checking each address separately.</p>
+          <p>Try RizeMetrics: <a href="https://rizemetricstool.com/" class="inline-link">https://rizemetricstool.com/</a></p>
+
+          <h2>What Makes a Good Website Score?</h2>
+          <p>A good website score depends on the metric you're looking at and the websites you're comparing.</p>
+          <p>There isn't one universal DA or PA score that guarantees good SEO performance. A newer website may naturally have lower authority metrics than an established website with a large backlink profile.</p>
+          <p>When using a Website Score Checker Online, consider the following:</p>
+          <ul>
+            <li>Compare your scores with websites in the same industry.</li>
+            <li>Track changes instead of judging your website from one report.</li>
+            <li>Review backlink quality alongside authority scores.</li>
+            <li>Pay attention to Spam Score and other available indicators.</li>
+            <li>Focus on useful content and a better website experience.</li>
+          </ul>
+          <p>If you want to Find Website Authority Score information for your competitors, use the same approach. Compare similar websites and look at the bigger picture rather than chasing a particular number.</p>
+
+          <h2>Common Mistakes to Avoid When Checking DA and PA</h2>
+          <p>Authority metrics can be helpful, but using them incorrectly can lead to poor SEO decisions.</p>
+          <h3>1. Treating DA as a Google ranking score</h3>
+          <p>Domain Authority is a third-party SEO metric. Google does not use Moz DA as a direct ranking factor.</p>
+          <h3>2. Focusing only on numbers</h3>
+          <p>A high score doesn't automatically mean a website has valuable content or quality backlinks.</p>
+          <h3>3. Ignoring Page Authority</h3>
+          <p>Your domain may have a good overall score, but individual pages can perform differently.</p>
+          <h3>4. Buying backlinks just to increase DA</h3>
+          <p>The quality and relevance of backlinks matter more than simply collecting a large number of links.</p>
+          <h3>5. Checking scores without taking action</h3>
+          <p>Reports are useful when they help you understand what needs attention. Use the information to improve your website rather than repeatedly checking numbers without a clear plan.</p>
+
+          <h2>Check Your Website's SEO Metrics for Free with RizeMetrics</h2>
+          <p>You don't always need an expensive SEO subscription to start understanding your website's authority.</p>
+          <p>RizeMetrics offers a convenient way to check Domain Authority, Page Authority, and Spam Score using a simple online tool. Whether you're a blogger, freelancer, website owner, or SEO professional, you can use these metrics as a starting point for reviewing your website.</p>
+          <p>There is no complicated setup, no sign-up requirement, and no login needed to get started. You can analyze website URLs and review available SEO information whenever you need it.</p>
+          <p>The best approach is to use these scores as a reference, learn what they mean, and gradually improve the things that genuinely matter to your website.</p>
+          <p>Check your website today with RizeMetrics: <a href="https://rizemetricstool.com/" class="inline-link">https://rizemetricstool.com/</a></p>
+
+          <div class="blog-cta-box">
+            <div>
+              <h3>Ready to Check Your Website's DA, PA &amp; Spam Score?</h3>
+              <p>Analyze your domain and individual URLs for free with RizeMetrics &mdash; no sign-up or login required.</p>
+            </div>
+            <a href="/" class="blog-cta-btn">Analyze Authority Now &rarr;</a>
+          </div>
+        </article>
         """,
     },
 
@@ -1708,6 +2157,7 @@ curl -X POST "http://127.0.0.1:8501/api/check" \\
               <h3 class="feature-box-title">Resources &amp; Learning</h3>
               <ul style="list-style:none; padding:0; margin:0.75rem 0 0; display:flex; flex-direction:column; gap:0.6rem;">
                 <li><a href="/blog" style="color:var(--primary); font-weight:600; text-decoration:none;">&rarr; SEO &amp; Graph Intelligence Blog</a></li>
+                <li><a href="/blog/free-da-pa-checker-online-for-websites" style="color:var(--primary); font-weight:600; text-decoration:none;">&rarr; Free DA PA Checker Online for Websites</a></li>
                 <li><a href="/seo-learning-center" style="color:var(--primary); font-weight:600; text-decoration:none;">&rarr; SEO Learning Center</a></li>
                 <li><a href="/beginners-guide" style="color:var(--primary); font-weight:600; text-decoration:none;">&rarr; Beginner's Guide to SEO</a></li>
                 <li><a href="/how-to-guides" style="color:var(--primary); font-weight:600; text-decoration:none;">&rarr; Actionable How-To Guides</a></li>
@@ -1751,4 +2201,6 @@ def get_footer_page_html(path: str) -> Optional[str]:
         body_html=page_data["body"],
         active_nav=page_data.get("active_nav", ""),
         canonical_path=normalized,
+        og_type=page_data.get("og_type", "website"),
+        og_image=page_data.get("og_image", ""),
     )
