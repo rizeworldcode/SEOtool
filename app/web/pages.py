@@ -573,10 +573,55 @@ def _get_page_styles() -> str:
     .blog-card-cta {
       display: inline-flex;
       align-items: center;
-      gap: 0.45rem;
-      font-size: 0.88rem;
+      gap: 0.5rem;
+      width: fit-content;
+      background: var(--nav-dark);
+      color: #ffffff;
+      font-family: 'Outfit', sans-serif;
+      font-size: 0.86rem;
       font-weight: 700;
-      color: var(--primary);
+      padding: 0.62rem 1.25rem;
+      border-radius: 9999px;
+      box-shadow: 0 3px 10px rgba(23, 27, 38, 0.16);
+      transition: background 0.18s ease, color 0.18s ease, transform 0.15s ease;
+    }
+
+    .blog-card-cta svg {
+      color: var(--accent-lime);
+      transition: transform 0.18s ease, color 0.18s ease;
+    }
+
+    .blog-card:hover .blog-card-cta {
+      background: var(--accent-lime);
+      color: #0f172a;
+      transform: translateY(-1px);
+    }
+
+    .blog-card:hover .blog-card-cta svg {
+      color: #0f172a;
+      transform: translateX(2px);
+    }
+
+    .blog-theme-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.38rem;
+      padding: 0.28rem 0.72rem;
+      border-radius: 9999px;
+      font-size: 0.75rem;
+      font-weight: 800;
+      background: rgba(217, 249, 66, 0.35);
+      color: #0f172a;
+      border: 1px solid rgba(132, 204, 22, 0.5);
+    }
+
+    .blog-meta-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      font-size: 0.8rem;
+      color: var(--text-soft);
+      font-weight: 600;
     }
 
     .blog-article {
@@ -584,23 +629,57 @@ def _get_page_styles() -> str:
       margin: 0 auto;
     }
 
+    .blog-article-title {
+      font-family: 'Outfit', sans-serif;
+      font-size: clamp(1.85rem, 3.6vw, 2.65rem);
+      font-weight: 900;
+      color: var(--text-main);
+      line-height: 1.18;
+      letter-spacing: -0.025em;
+      margin: 0 0 0.85rem;
+    }
+
+    .blog-article-lead {
+      font-size: 1.06rem;
+      color: var(--text-soft);
+      line-height: 1.65;
+      margin: 0 0 1.35rem;
+      font-weight: 500;
+    }
+
     .blog-breadcrumb {
       display: inline-flex;
       align-items: center;
-      gap: 0.45rem;
-      font-size: 0.86rem;
+      gap: 0.5rem;
+      font-family: 'Outfit', sans-serif;
+      font-size: 0.85rem;
       font-weight: 700;
-      color: var(--primary);
+      color: #ffffff;
       text-decoration: none;
-      margin-bottom: 1.35rem;
-      padding: 0.4rem 0.85rem;
-      background: #eff6ff;
-      border: 1px solid #bfdbfe;
+      margin-bottom: 1.45rem;
+      padding: 0.52rem 1.15rem;
+      background: var(--nav-dark);
+      border: 1px solid #282f3f;
       border-radius: 9999px;
+      box-shadow: 0 3px 10px rgba(23, 27, 38, 0.14);
+      transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease, transform 0.15s ease;
+    }
+
+    .blog-breadcrumb svg {
+      color: var(--accent-lime);
+      transition: transform 0.18s ease, color 0.18s ease;
     }
 
     .blog-breadcrumb:hover {
-      background: #dbeafe;
+      background: var(--accent-lime);
+      color: #0f172a;
+      border-color: var(--accent-lime);
+      transform: translateY(-1px);
+    }
+
+    .blog-breadcrumb:hover svg {
+      color: #0f172a;
+      transform: translateX(-2px);
     }
 
     .blog-article-meta {
@@ -671,9 +750,16 @@ def _get_page_styles() -> str:
     }
 
     .blog-article a.inline-link {
-      color: var(--primary);
+      color: var(--text-main);
       font-weight: 700;
-      text-decoration: underline;
+      text-decoration: none;
+      border-bottom: 2px solid #a3e635;
+      padding-bottom: 1px;
+      transition: background 0.15s ease;
+    }
+
+    .blog-article a.inline-link:hover {
+      background: rgba(217, 249, 66, 0.35);
     }
 
     .blog-cta-box {
@@ -1286,6 +1372,30 @@ def render_page(
     safe_subtitle = html.escape(subtitle)
     safe_og_type = html.escape(og_type or "website")
     safe_og_image = html.escape(resolved_og_image)
+    is_article = (og_type == "article")
+    hero_heading_html = (
+        f'<div class="hero-main-title">{safe_title}</div>'
+        if is_article
+        else f'<h1 class="hero-main-title">{safe_title}</h1>'
+    )
+    article_ld_json = ""
+    if is_article:
+        import json as _json
+        ld_obj = {
+            "@context": "https://schema.org",
+            "@type": "BlogPosting",
+            "headline": title,
+            "description": subtitle,
+            "image": resolved_og_image,
+            "mainEntityOfPage": canonical_url,
+            "author": {"@type": "Organization", "name": "RizeMetrics"},
+            "publisher": {"@type": "Organization", "name": "RizeMetrics"},
+        }
+        article_ld_json = (
+            '\n  <script type="application/ld+json">\n  '
+            + _json.dumps(ld_obj, indent=2)
+            + "\n  </script>"
+        )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1327,7 +1437,7 @@ def render_page(
   <link rel="apple-touch-icon" href="/logo.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Outfit:wght@500;600;700;800;900&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Outfit:wght@500;600;700;800;900&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">{article_ld_json}
   <style>
 {styles}
   </style>
@@ -1375,12 +1485,15 @@ def render_page(
         <span class="dot"></span>
         <span>{html.escape(category)}</span>
       </div>
-      <h1 class="hero-main-title">{html.escape(title)}</h1>
+      {hero_heading_html}
       <p class="hero-desc">{html.escape(subtitle)}</p>
 
       <div class="hero-quick-action">
         <input type="text" id="quickUrlInput" placeholder="Analyze a domain (e.g. zoniraz.com)" onkeydown="if(event.key==='Enter') window.location.href='/?check=' + encodeURIComponent(this.value)">
-        <button type="button" onclick="const v=document.getElementById('quickUrlInput').value; if(v) window.location.href='/?check=' + encodeURIComponent(v);">Analyze Now &rarr;</button>
+        <button type="button" onclick="const v=document.getElementById('quickUrlInput').value; if(v) window.location.href='/?check=' + encodeURIComponent(v);">
+          <span>Analyze Now</span>
+          <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+        </button>
       </div>
     </div>
   </section>
@@ -1421,12 +1534,21 @@ FOOTER_PAGES: Dict[str, Dict[str, Any]] = {
               </div>
               <div class="blog-card-body">
                 <div class="blog-card-meta">
-                  <span class="tag-badge tag-green">SEO Authority Guide</span>
-                  <span class="blog-card-date">December 2026 &bull; 6 min read</span>
+                  <span class="blog-theme-badge">
+                    <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+                    <span>SEO Authority Guide</span>
+                  </span>
+                  <span class="blog-meta-chip">
+                    <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                    <span>December 2026 &bull; 6 min read</span>
+                  </span>
                 </div>
                 <h3 class="blog-card-title">Free DA PA Checker Online for Websites</h3>
                 <p class="blog-card-desc">Understanding how strong your domain and individual pages are can help you make better SEO decisions. Learn how to check Domain Authority (DA), Page Authority (PA), and Spam Score online for free.</p>
-                <span class="blog-card-cta">Read Full Article &rarr;</span>
+                <span class="blog-card-cta">
+                  <span>Read Full Article</span>
+                  <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+                </span>
               </div>
             </a>
           </div>
@@ -1476,15 +1598,31 @@ FOOTER_PAGES: Dict[str, Dict[str, Any]] = {
         "og_image": "/images/free-da-pa-checker-online-for-websites.webp",
         "body": """
         <article class="blog-article">
-          <a href="/blog" class="blog-breadcrumb">&larr; Back to All Blog Posts</a>
+          <a href="/blog" class="blog-breadcrumb">
+            <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>
+            <span>Back to All Blog Posts</span>
+          </a>
+
+          <h1 class="blog-article-title">Free DA PA Checker Online for Websites</h1>
+          <p class="blog-article-lead">Understanding how strong your domain and individual pages are can help you make better decisions when improving your website with a Free DA PA Checker Online for Websites.</p>
 
           <div class="blog-article-meta">
-            <span class="tag-badge tag-green">Website Authority</span>
-            <span>Published: December 2026</span>
-            <span>&bull;</span>
-            <span>6 min read</span>
-            <span>&bull;</span>
-            <span>By RizeMetrics Editorial</span>
+            <span class="blog-theme-badge">
+              <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+              <span>Website Authority</span>
+            </span>
+            <span class="blog-meta-chip">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+              <span>December 2026</span>
+            </span>
+            <span class="blog-meta-chip">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              <span>6 min read</span>
+            </span>
+            <span class="blog-meta-chip">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+              <span>RizeMetrics Editorial</span>
+            </span>
           </div>
 
           <figure class="blog-featured-figure">
@@ -1631,7 +1769,10 @@ FOOTER_PAGES: Dict[str, Dict[str, Any]] = {
               <h3>Ready to Check Your Website's DA, PA &amp; Spam Score?</h3>
               <p>Analyze your domain and individual URLs for free with RizeMetrics &mdash; no sign-up or login required.</p>
             </div>
-            <a href="/" class="blog-cta-btn">Analyze Authority Now &rarr;</a>
+            <a href="/" class="blog-cta-btn">
+              <span>Analyze Authority Now</span>
+              <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </a>
           </div>
         </article>
         """,

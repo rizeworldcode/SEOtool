@@ -5669,7 +5669,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <h3 class="overview-cta-title">Check Website Authority and SEO Metrics</h3>
               <p class="overview-cta-desc">Explore your website metrics and continue your SEO research with RizeMetrics.</p>
             </div>
-            <a href="https://rizemetricstool.com/" class="overview-cta-btn">Analyze Authority &rarr;</a>
+            <a href="https://rizemetricstool.com/" class="overview-cta-btn">
+              <span>Analyze Authority</span>
+              <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+            </a>
           </div>
         </div>
       </div>
