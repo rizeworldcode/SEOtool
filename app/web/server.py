@@ -280,6 +280,7 @@ def extract_clean_bulk_tokens(raw_items: List[str]) -> List[str]:
             cleaned = part.strip().strip("\"'`<>()[]{}")
             if not cleaned:
                 continue
+            cleaned = re.sub(r"^(?:ttps|htps|htp)://", "https://", cleaned, flags=re.IGNORECASE)
             low = cleaned.lower()
             if low in _CSV_HEADER_STOPWORDS:
                 continue

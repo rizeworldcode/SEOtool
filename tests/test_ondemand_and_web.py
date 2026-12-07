@@ -1066,3 +1066,206 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
     assert "run" in cli_res.output
     assert "test-auth" in cli_res.output
     assert compute_db_sha256("./data/linkpilot.db") == sha_b
+
+
+def test_audit_six_gap_fixes_regression(monkeypatch):
+    """
+    Regression coverage for all 6 audit fixes:
+    1) S26 word-boundary check (socialistener.com must not match 'cialis').
+    2) S12 + S17 meta-keywords weight de-duplication (clean site stays Low Spam).
+    3) Scheme typo auto-repair ('ttps://' -> 'https://') in normalize & bulk parser.
+    4) Multi-tenant subdomain PA isolation (subdomains do not inherit platform ~99 PA).
+    5) Root vs subpage DA invariance under root timeout / subpage outlink diff + PA >= 1.0 floor.
+    6) Known URL shortlink (qr.ae) 302 resolution to destination domain (quora.com).
+    """
+    from app.authority.ondemand import CrawledPageSummary, compute_moz_spam_score
+    from app.web.server import extract_clean_bulk_tokens
+
+    # 1. S26 word-boundary check: socialistener.com vs buy-cialis-online.com
+    _, _, _, clean_flags, _ = compute_moz_spam_score(
+        site_boundary="socialistener.com",
+        target_url="https://socialistener.com/",
+        target_summary=None,
+        internal_links=[],
+        external_links=[],
+        archive_snapshots=50,
+        domain_age_years=6,
+        discovered_pages_count=5,
+    )
+    assert not any("[S26]" in f for f in clean_flags)
+
+    _, _, _, toxic_flags, _ = compute_moz_spam_score(
+        site_boundary="buy-cialis-online.com",
+        target_url="https://buy-cialis-online.com/",
+        target_summary=None,
+        internal_links=[],
+        external_links=[],
+        archive_snapshots=50,
+        domain_age_years=6,
+        discovered_pages_count=5,
+    )
+    assert any("[S26]" in f for f in toxic_flags)
+
+    # 2. S12 + S17 meta-keywords de-duplication: clean site with long meta keywords stays Low Spam
+    meta_kw_summary = CrawledPageSummary(
+        url="https://clean-directory.org/",
+        normalized_url="https://clean-directory.org/",
+        domain="clean-directory.org",
+        http_status=200,
+        title="Clean Business Directory for Local Verified Listings",
+        meta_description="Verified clean business directory with structured categories, reviews, and editorial listings across major cities.",
+        canonical_url="https://clean-directory.org/",
+        visible_word_count=650,
+        has_meta_keywords=True,
+        meta_keywords_len=140,
+        has_gtm=True,
+        has_font_api=True,
+        has_fb_pixel=True,
+        has_doubleclick=True,
+        has_favicon=True,
+        has_apple_touch_icon=True,
+        has_phone=True,
+        has_email=True,
+        has_social_links=True,
+        html_bytes=22000,
+    )
+    kw_pct, _, _, kw_flags, _ = compute_moz_spam_score(
+        site_boundary="clean-directory.org",
+        target_url="https://clean-directory.org/",
+        target_summary=meta_kw_summary,
+        internal_links=[],
+        external_links=[],
+        archive_snapshots=120,
+        domain_age_years=8,
+        discovered_pages_count=6,
+    )
+    assert any("[S12]" in f for f in kw_flags)
+    assert any("[S17]" in f for f in kw_flags)
+    assert kw_pct < 31.0
+
+    # 3. Scheme typo auto-repair ('ttps://' / 'htps://')
+    t_url, _, root_u, dom = normalize_user_target("ttps://FoldAds.com/")
+    assert t_url == "https://foldads.com/"
+    assert dom == "foldads.com"
+    assert root_u == "https://foldads.com/"
+    parsed_bulk = extract_clean_bulk_tokens(["ttps://FoldAds.com/\nhtps://Example.com/test"])
+    assert "https://FoldAds.com/" in parsed_bulk
+    assert "https://Example.com/test" in parsed_bulk
+
+    # Bypass offline DNS lookup in sandbox for MockTransport handlers in steps 4-6
+    monkeypatch.setattr("app.authority.ondemand.validate_url_safety", lambda url: url)
+
+    # 4. Multi-tenant subdomain PA isolation (mybrand.wikidot.com -> root wikidot.com)
+    def multi_tenant_handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if "mybrand.wikidot.com" in u:
+            return httpx.Response(
+                200,
+                text="<html><head><title>My Brand Profile</title></head><body><p>About RizeWorld Institute.</p></body></html>",
+            )
+        if "wikidot.com" in u:
+            return httpx.Response(
+                200,
+                text="<html><head><title>Wikidot Home</title></head><body><a href='/features'>Features</a></body></html>",
+            )
+        return httpx.Response(404, text="")
+
+    mt_client = httpx.Client(transport=httpx.MockTransport(multi_tenant_handler))
+    try:
+        mt_analyzer = OnDemandAuthorityAnalyzer(
+            max_internal_pages=3,
+            enable_live_crawl=True,
+            enable_archive_lookup=False,
+            persist_to_mongodb=False,
+            http_client=mt_client,
+        )
+        mt_rep = mt_analyzer.analyze("https://mybrand.wikidot.com/")
+        assert mt_rep.status == "COMPLETED"
+        assert mt_rep.domain_name == "wikidot.com"
+        assert mt_rep.root_url == "https://wikidot.com/"
+        assert mt_rep.lp_da_display > 80.0
+        assert mt_rep.target_pa_display >= 1.0
+        assert mt_rep.target_pa_display < mt_rep.lp_da_display
+    finally:
+        mt_client.close()
+
+    # 5. Root vs subpage DA invariance + PA >= 1.0 floor (when root times out on Majestic site OR subpage has noisy outlinks)
+    def invar_handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if "penzu.com/p/noisy-subpage" in u:
+            return httpx.Response(
+                200,
+                text=(
+                    "<html><head><title>Subpage Entry</title>"
+                    "<meta name='keywords' content='seo,backlinks,marketing,keywords,overflow,extra,tokens,more,long,list'>"
+                    "</head><body><p>Entry content</p><a href='https://ext1.example.net'>Ext1</a>"
+                    "<a href='https://ext2.example.org'>Ext2</a></body></html>"
+                ),
+            )
+        if "penzu.com" in u:
+            return httpx.Response(504, text="Gateway Timeout")
+        if "invariance-check-site.org" in u:
+            if u.endswith("/deep/subpage/item"):
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<html><head><title>Subpage Listing</title>"
+                        "<meta name='keywords' content='a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z,extra,words,here'>"
+                        "</head><body><p>Listing item</p><a href='https://ext1.example.net'>Ext1</a></body></html>"
+                    ),
+                )
+            return httpx.Response(
+                200,
+                text="<html><head><title>Home</title></head><body><a href='/deep/subpage/item'>Item</a></body></html>",
+            )
+        return httpx.Response(404, text="")
+
+    invar_client = httpx.Client(transport=httpx.MockTransport(invar_handler))
+    try:
+        invar_az = OnDemandAuthorityAnalyzer(
+            max_internal_pages=3,
+            enable_live_crawl=True,
+            enable_archive_lookup=False,
+            persist_to_mongodb=False,
+            http_client=invar_client,
+        )
+        pz_root = invar_az.analyze("https://penzu.com/")
+        pz_sub = invar_az.analyze("https://penzu.com/p/noisy-subpage")
+        assert pz_root.status == "COMPLETED"
+        assert pz_sub.status == "COMPLETED"
+        assert pz_root.lp_da_display == pz_sub.lp_da_display
+
+        root_rep = invar_az.analyze("https://invariance-check-site.org/")
+        sub_rep = invar_az.analyze("https://invariance-check-site.org/deep/subpage/item")
+        assert root_rep.status == "COMPLETED"
+        assert sub_rep.status == "COMPLETED"
+        assert root_rep.lp_da_display == sub_rep.lp_da_display
+        assert root_rep.target_pa_display >= 1.0
+        assert sub_rep.target_pa_display >= 1.0
+    finally:
+        invar_client.close()
+
+    # 6. Shortlink (qr.ae) resolution to destination domain (quora.com)
+    def shortlink_handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if "qr.ae/pF4TSE" in u:
+            return httpx.Response(302, headers={"location": "https://www.quora.com/profile/Test-User"})
+        if "quora.com" in u:
+            return httpx.Response(200, text="<html><head><title>Quora Profile</title></head><body><h1>Test User</h1></body></html>")
+        return httpx.Response(404, text="")
+
+    sl_client = httpx.Client(transport=httpx.MockTransport(shortlink_handler))
+    try:
+        sl_az = OnDemandAuthorityAnalyzer(
+            max_internal_pages=3,
+            enable_live_crawl=True,
+            enable_archive_lookup=False,
+            persist_to_mongodb=False,
+            http_client=sl_client,
+        )
+        sl_rep = sl_az.analyze("https://qr.ae/pF4TSE")
+        assert sl_rep.status == "COMPLETED"
+        assert sl_rep.domain_name == "quora.com"
+        assert sl_rep.lp_da_display >= 90.0
+    finally:
+        sl_client.close()
