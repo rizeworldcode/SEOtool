@@ -1269,3 +1269,547 @@ def test_audit_six_gap_fixes_regression(monkeypatch):
         assert sl_rep.lp_da_display >= 90.0
     finally:
         sl_client.close()
+
+
+def test_agent_auth_hardening_and_manual_gate_resume():
+    """
+    Verify auth CTA noise filtering, field safety (no 'storage'->'age', no search 'keywords',
+    no newsletter AUTH_EMAIL_STEP), CAPTCHA/OTP auto-resume gate polling, and direct auth probing.
+    """
+    from app.agent.dom_planner import (
+        classify_auth_screen,
+        detect_human_verification_gate,
+        plan_form_actions,
+    )
+    from app.agent.runner import _probe_direct_auth_url, _wait_or_prompt_on_gate
+
+    kit = {
+        "project_url": "https://rizemetricstool.com/",
+        "domain_name": "rizemetricstool.com",
+        "brand_name": "Rize Metrics",
+        "username": "rizemetrics",
+        "contact_email": "rizemetricstool@gmail.com",
+        "signup_password": "TestPassword@2026",
+        "short_bio": "SEO metrics platform",
+        "long_description": "Rize Metrics backlink and domain analyzer.",
+        "category": "Software",
+        "anchor_keywords": ["seo metrics", "domain authority"],
+    }
+
+    # 1. Word-boundary & noise filtering on Editorial / Outreach Only landing pages
+    noisy_landing = {
+        "page_title": "Home",
+        "h1": "Welcome",
+        "fields": [],
+        "buttons": [
+            {"selector": "#careers_btn", "type": "button", "text": "Join our team!"},
+            {"selector": "#blog_btn", "type": "button", "text": "Baby massage made simple: how to get started and build it into your routine"},
+            {"selector": "#signin_btn", "type": "button", "text": "Sign in"},
+        ],
+        "links": [],
+    }
+    nav_plan = plan_form_actions(noisy_landing, project_kit=kit, submission_type="Editorial / Outreach Only")
+    assert nav_plan["mode"] == "CLICK_ELEMENT"
+    assert nav_plan["nav_selector"] == "#signin_btn"
+
+    # 2. 'storage' / 'package' / 'message' must NOT map to 'age'
+    storage_dom = {
+        "page_title": "Create Account",
+        "h1": "Register",
+        "fields": [
+            {"selector": "#em", "form_idx": 0, "tag": "input", "type": "email", "name": "email"},
+            {"selector": "#pw", "form_idx": 0, "tag": "input", "type": "password", "name": "password"},
+            {"selector": "#pkg", "form_idx": 0, "tag": "input", "type": "text", "name": "storage_package", "placeholder": "Storage package"},
+        ],
+        "buttons": [{"selector": "#reg", "form_idx": 0, "type": "submit", "text": "Register"}],
+        "links": [],
+    }
+    st_plan = plan_form_actions(storage_dom, project_kit=kit, submission_type="Editorial / Outreach Only")
+    purposes = [f["purpose"] for f in st_plan["fills"]]
+    assert "age" not in purposes
+    assert "email" in purposes and "password" in purposes
+
+    # 3. Search 'keywords' box & footer newsletter must NOT be mistaken for submission/auth
+    search_only_dom = {
+        "page_title": "View Free Ads",
+        "h1": "Classifieds",
+        "fields": [
+            {"selector": "#q_kw", "form_idx": 0, "tag": "input", "type": "text", "name": "keywords", "placeholder": "Search keywords..."},
+        ],
+        "buttons": [{"selector": "#srch", "form_idx": 0, "type": "submit", "text": "Find"}],
+        "links": [{"selector": "#reg_lnk", "href": "/register", "text": "Register"}],
+    }
+    assert classify_auth_screen(search_only_dom, "https://viewfreeads.com/") == "LANDING"
+    srch_plan = plan_form_actions(search_only_dom, project_kit=kit, submission_type="Editorial / Outreach Only")
+    assert srch_plan["mode"] in ("CLICK_LINK", "CLICK_ELEMENT")
+    assert srch_plan["nav_selector"] == "#reg_lnk"
+
+    newsletter_dom = {
+        "page_title": "SitePoint Articles",
+        "h1": "Learn Web Dev",
+        "fields": [
+            {"selector": "#nl_email", "form_idx": 0, "tag": "input", "type": "email", "name": "email", "placeholder": "Enter email"},
+        ],
+        "buttons": [{"selector": "#nl_sub", "form_idx": 0, "type": "submit", "text": "Subscribe to Newsletter"}],
+        "links": [],
+    }
+    assert classify_auth_screen(newsletter_dom, "https://sitepoint.com/") == "LANDING"
+
+    # 4. Captcha solved clearing + OTP gate detection
+    g_unsolved = detect_human_verification_gate(
+        "", "https://example.com/register", "Sign Up",
+        dom_snapshot={"visible_captcha_reason": "Google reCAPTCHA checkbox visible", "captcha_solved": False},
+    )
+    assert g_unsolved["gated"] is True
+
+    g_solved = detect_human_verification_gate(
+        "", "https://example.com/register", "Sign Up",
+        dom_snapshot={"visible_captcha_reason": "Google reCAPTCHA checkbox visible", "captcha_solved": True, "visible_text_sample": ""},
+    )
+    assert g_solved["gated"] is False
+
+    # 5. _wait_or_prompt_on_gate auto-submits once user types OTP in Chrome and resumes cleanly!
+    class FakeLocator:
+        def __init__(self, parent_page, sel):
+            self.parent_page = parent_page
+            self.sel = sel
+
+        @property
+        def first(self):
+            return self
+
+        def click(self, timeout=3000):
+            self.parent_page.url = "https://example.com/dashboard"
+            self.parent_page.otp_cleared = True
+
+    class FakePage:
+        def __init__(self):
+            self.url = "https://example.com/verify-otp"
+            self.ticks = 0
+            self.otp_cleared = False
+
+        def title(self):
+            return "Dashboard" if self.otp_cleared else "Verify OTP"
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def locator(self, sel):
+            return FakeLocator(self, sel)
+
+        def evaluate(self, js, arg=None):
+            if "let hud" in str(js):
+                return None
+            if "visibleCaptchaReason" in str(js):
+                self.ticks += 1
+                if self.otp_cleared:
+                    return {
+                        "visible_captcha_reason": "",
+                        "captcha_solved": False,
+                        "has_otp_inputs": False,
+                        "otp_filled_len": 0,
+                        "skip_requested": False,
+                        "visible_text_sample": "Welcome dashboard log out",
+                        "buttons": [],
+                    }
+                return {
+                    "visible_captcha_reason": "",
+                    "captcha_solved": False,
+                    "has_otp_inputs": True,
+                    "otp_filled_len": 6 if self.ticks >= 2 else 0,
+                    "skip_requested": False,
+                    "visible_text_sample": "Enter verification code",
+                    "buttons": [{"selector": "#verify_btn", "type": "submit", "text": "Verify Code"}],
+                }
+            return None
+
+    fake_p = FakePage()
+    otp_gate = {"gated": True, "gate_type": "OTP_OR_EMAIL_VERIFY", "reason": "OTP active"}
+    res_gate = _wait_or_prompt_on_gate(fake_p, otp_gate, "Task #1", interactive=False, skip_gated=False, gate_wait_seconds=30)
+    assert res_gate == "cleared"
+    assert fake_p.otp_cleared is True
+
+    # 6. Direct auth route probing discovers /register when homepage is empty
+    class FakeResp:
+        def __init__(self, st, url, txt):
+            self.status = st
+            self.url = url
+            self._txt = txt
+
+        def text(self):
+            return self._txt
+
+    class FakeReqCtx:
+        def get(self, url, timeout=3000):
+            if url.endswith("/register"):
+                return FakeResp(200, url, "<form><input type='email'><input type='password'><button>Create Account</button></form>")
+            return FakeResp(404, url, "Not Found")
+
+    class FakeContext:
+        request = FakeReqCtx()
+
+    probed = _probe_direct_auth_url(FakeContext(), fake_p, "https://example.com/", set())
+    assert probed == "https://example.com/register"
+
+
+def test_agent_playbooks_imap_and_phase2_platform_routing(tmp_path):
+    """
+    Verify per-site playbook & credential vault persistence, IMAP OTP/link extraction,
+    platform-family fingerprinting (XenForo, Osclass, WordPress), and Phase-2 dashboard probing.
+    """
+    from app.agent.dom_planner import detect_platform_family
+    from app.agent.email_verifier import extract_otp_and_verify_link_from_text, infer_imap_host
+    from app.agent.runner import _probe_post_auth_dashboard_url
+    from app.agent.site_playbooks import get_site_playbook, get_verified_password, record_site_playbook
+
+    # 1. Per-site Playbook & Credential Vault round-trip
+    pb_file = str(tmp_path / "playbooks.json")
+    record_site_playbook(
+        "www.writeupcafe.com",
+        platform_family="web2_blog",
+        auth_url="https://writeupcafe.com/login/",
+        profile_or_submit_url="https://writeupcafe.com/profile/settings",
+        verified_email="rizemetricstool@gmail.com",
+        verified_password="VerifiedPass@99",
+        last_status="SUBMITTED",
+        succeeded=True,
+        playbook_path=pb_file,
+    )
+    loaded = get_site_playbook("writeupcafe.com", playbook_path=pb_file)
+    assert loaded["platform_family"] == "web2_blog"
+    assert loaded["auth_url"] == "https://writeupcafe.com/login/"
+    assert loaded["profile_or_submit_url"] == "https://writeupcafe.com/profile/settings"
+    assert loaded["success_count"] == 1
+    assert get_verified_password("https://writeupcafe.com/", "rizemetricstool@gmail.com", playbook_path=pb_file) == "VerifiedPass@99"
+
+    # 2. IMAP Host inference + OTP & Activation Link extraction
+    assert infer_imap_host("rizemetricstool@gmail.com") == "imap.gmail.com"
+    assert infer_imap_host("user@outlook.com") == "outlook.office365.com"
+
+    otp_extracted = extract_otp_and_verify_link_from_text(
+        subject="Verify your BandLab account (2026)",
+        body_text="Welcome! Your verification code is 492817. It expires in 10 minutes.",
+        body_html="<a href='https://bandlab.com/unsubscribe'>Unsubscribe</a>",
+        target_domain="bandlab.com",
+    )
+    assert otp_extracted["otp_code"] == "492817"
+    assert otp_extracted["verify_url"] is None
+
+    link_extracted = extract_otp_and_verify_link_from_text(
+        subject="Confirm your WriteUpCafe email",
+        body_text="Please activate your account.",
+        body_html=(
+            "<a href='https://writeupcafe.com/privacy'>Privacy</a>"
+            "<a href='https://writeupcafe.com/verify-email?token=abc987def'>Verify Email</a>"
+        ),
+        target_domain="writeupcafe.com",
+    )
+    assert link_extracted["verify_url"] == "https://writeupcafe.com/verify-email?token=abc987def"
+
+    # 3. Platform-family fingerprinting & Phase-2 post-auth dashboard URL probing
+    xf_snap = {
+        "visible_text_sample": "Forum discussions",
+        "links": [{"href": "/account/account-details"}, {"href": "/threads/seo-tips.123/"}],
+    }
+    assert detect_platform_family(xf_snap, "https://webmastersun.com/") == "xenforo"
+
+    os_snap = {
+        "visible_text_sample": "Publish an ad free classifieds",
+        "links": [{"href": "/item/new"}],
+    }
+    assert detect_platform_family(os_snap, "https://freeadsonline.biz/") == "osclass"
+
+    class FakeResp:
+        def __init__(self, st, url, txt):
+            self.status = st
+            self.url = url
+            self._txt = txt
+
+        def text(self):
+            return self._txt
+
+    class FakeReqCtx:
+        def get(self, url, timeout=3000):
+            if url.endswith("/account/account-details"):
+                return FakeResp(200, url, "<form><input name='website' type='url'><textarea name='about'></textarea></form>")
+            return FakeResp(404, url, "Not Found")
+
+    class FakeCtx:
+        request = FakeReqCtx()
+
+    post_url = _probe_post_auth_dashboard_url(FakeCtx(), "https://webmastersun.com/", "xenforo", set())
+    assert post_url == "https://webmastersun.com/account/account-details"
+
+    # 4. CLI `agent --help` lists save-cred & DB stays unchanged
+    sha_before = compute_db_sha256("./data/linkpilot.db")
+    cli_res = runner.invoke(cli_app, ["agent", "--help"])
+    assert cli_res.exit_code == 0
+    assert "save-cred" in cli_res.output
+    assert compute_db_sha256("./data/linkpilot.db") == sha_before
+
+
+def test_agent_log_fixes_classification_traps_city_and_reset_all():
+    """
+    Verify real-log fixes:
+    1) `/login` page with navbar 'Register' button stays LOGIN (never SIGNUP).
+    2) support.*/Terms-of-Use, /premium/sign-up/, and #google_vignette links are filtered.
+    3) `.stile/challenge/verify` and 'confirm you are not a robot' trigger human gate.
+    4) `?view=selectcity` picks a city/region link to advance to post-ad form.
+    5) `_probe_direct_auth_url` accepts SPA shell `/register` routes & subpage->root fallback.
+    6) `reset_unfinished_agent_tasks(..., include_submitted=True)` resets SUBMITTED/SKIPPED tasks.
+    """
+    from app.agent.campaign_store import create_agent_campaign, reset_unfinished_agent_tasks, update_agent_task
+    from app.agent.dom_planner import classify_auth_screen, detect_human_verification_gate, plan_form_actions
+    from app.agent.runner import _probe_direct_auth_url
+
+    kit = {
+        "project_url": "https://rizemetricstool.com/",
+        "domain_name": "rizemetricstool.com",
+        "brand_name": "Rize Metrics",
+        "contact_email": "rizemetricstool@gmail.com",
+        "signup_password": "TestPassword@2026",
+        "city": "Delhi",
+    }
+
+    # 1. `/login` with navbar 'Register' button stays LOGIN
+    slideserve_login_dom = {
+        "page_title": "SlideServe Member Access",
+        "h1": "Member Sign In",
+        "fields": [
+            {"selector": "#login_email", "form_idx": 1, "tag": "input", "type": "email", "name": "email"},
+            {"selector": "#login_pwd", "form_idx": 1, "tag": "input", "type": "password", "name": "password"},
+        ],
+        "buttons": [
+            {"selector": "#nav_reg", "form_idx": 0, "type": "button", "text": "Register"},
+            {"selector": "#submit_btn", "form_idx": 1, "type": "submit", "text": "Submit"},
+        ],
+        "links": [],
+    }
+    assert classify_auth_screen(slideserve_login_dom, "https://www.slideserve.com/login") == "LOGIN"
+
+    # 2. support.scribd.com, /premium/sign-up/, and #google_vignette are filtered
+    trap_landing = {
+        "page_title": "Home",
+        "h1": "Home",
+        "fields": [],
+        "buttons": [],
+        "links": [
+            {"selector": "#l1", "href": "https://support.scribd.com/hc/en-us/articles/Terms-of-Use", "text": "Sign in Terms"},
+            {"selector": "#l2", "href": "/premium/sign-up/", "text": "Start Free Trial Register"},
+            {"selector": "#l3", "href": "https://example.com/#google_vignette", "text": "Post Free Ad"},
+            {"selector": "#l4", "href": "/users/sign_up", "text": "Sign up"},
+        ],
+    }
+    trap_plan = plan_form_actions(trap_landing, project_kit=kit, submission_type="Editorial / Outreach Only")
+    assert trap_plan["nav_selector"] == "#l4"
+
+    # 3. `.stile/challenge/verify` and text robot prompt trigger gate
+    stile_gate = detect_human_verification_gate("", "https://edaboard.com/.stile/challenge/verify", "Just checking")
+    assert stile_gate["gated"] is True
+    assert stile_gate["gate_type"] == "ANTI_BOT"
+
+    robot_gate = detect_human_verification_gate(
+        "",
+        "https://issuu.com/signin",
+        "Sign in",
+        dom_snapshot={
+            "visible_captcha_reason": "",
+            "captcha_solved": False,
+            "visible_text_sample": "Please confirm you are not a robot by following the instructions below your details.",
+            "validation_errors": [],
+        },
+    )
+    assert robot_gate["gated"] is True
+    assert robot_gate["gate_type"] == "CAPTCHA"
+
+    # 4. City selector step (`?view=selectcity&targetview=post`) picks preferred city link
+    city_dom = {
+        "page_title": "Select City",
+        "h1": "Choose City",
+        "fields": [],
+        "buttons": [],
+        "links": [
+            {"selector": "#c1", "href": "/?view=post&cityid=5", "text": "Mumbai"},
+            {"selector": "#c2", "href": "/?view=post&cityid=9", "text": "Delhi"},
+            {"selector": "#out", "href": "/logout", "text": "Log Out"},
+        ],
+    }
+    city_plan = plan_form_actions(
+        city_dom,
+        project_kit=kit,
+        submission_type="Classifieds",
+        already_registered=True,
+        page_url="https://www.freeclassifiedssites.com/?view=selectcity&targetview=post&cityid=0",
+    )
+    assert city_plan["mode"] == "CLICK_LINK"
+    assert city_plan["nav_selector"] == "#c2"
+
+    # 5. SPA `/register` & subpage->root probing
+    class FakeResp:
+        def __init__(self, st, url, txt):
+            self.status = st
+            self.url = url
+            self._txt = txt
+
+        def text(self):
+            return self._txt
+
+    class FakeSpaReq:
+        def get(self, url, timeout=3000):
+            if url == "https://mega.nz/":
+                return FakeResp(404, url, "")
+            if url == "https://mega.nz/register":
+                return FakeResp(200, url, "<html><body><div id='root'></div><script src='/app.js'></script></body></html>")
+            return FakeResp(404, url, "")
+
+    class FakeSpaCtx:
+        request = FakeSpaReq()
+
+    spa_url = _probe_direct_auth_url(FakeSpaCtx(), None, "https://mega.nz/fm/xyz", set())
+    assert spa_url == "https://mega.nz/register"
+
+    # 6. `reset_unfinished_agent_tasks(..., include_submitted=True)` resets SUBMITTED & SKIPPED
+    camp = create_agent_campaign(
+        project_kit=kit,
+        target_items=[{"target_url": "https://a.com", "domain_name": "a.com"}, {"target_url": "https://b.com", "domain_name": "b.com"}],
+    )
+    cid = camp["campaign_id"]
+    t_ids = [t["task_id"] for t in camp["tasks"]]
+    update_agent_task(cid, t_ids[0], status="SUBMITTED")
+    update_agent_task(cid, t_ids[1], status="SKIPPED")
+    assert reset_unfinished_agent_tasks(cid, include_submitted=False) == 0
+    assert reset_unfinished_agent_tasks(cid, include_submitted=True) == 2
+
+
+def test_agent_mail_wait_new_tabs_and_google_oauth_hybrid():
+    """
+    Verify:
+    1) `_wait_for_mail_verification` waits until a new tab opens on the verified domain (from Gmail click)
+       and returns the verified tab instead of advancing to the next website.
+    2) `_close_extra_tabs` preserves protected previous-site tabs (`protected_pages`).
+    3) `prefer_google_oauth=True` chooses 'Continue with Google' and auto-selects Google account chooser / consent
+       without blocking on SSO_LOGIN_WALL when logged into Google.
+    4) `_has_google_session_cookies` accurately detects Google session cookies.
+    """
+    from app.agent.dom_planner import detect_human_verification_gate, plan_form_actions
+    from app.agent.runner import _close_extra_tabs, _has_google_session_cookies, _wait_for_mail_verification
+
+    kit = {
+        "project_url": "https://rizemetricstool.com/",
+        "domain_name": "rizemetricstool.com",
+        "brand_name": "Rize Metrics",
+        "contact_email": "rizemetricstool@gmail.com",
+        "signup_password": "TestPassword@2026",
+    }
+
+    # 1. Mail verification waits & switches to newly opened activation tab on target domain
+    class FakeMailPage:
+        def __init__(self, url, ctx):
+            self.url = url
+            self.ctx = ctx
+            self.ticks = 0
+            self.brought = False
+
+        def title(self):
+            return "Check Email"
+
+        def bring_to_front(self):
+            self.brought = True
+
+        def wait_for_timeout(self, ms):
+            self.ticks += 1
+            if self.ticks == 2 and len(self.ctx.pages) == 1:
+                self.ctx.pages.append(FakeMailPage("https://boards.straightdope.com/u/activate-account/ok", self.ctx))
+
+        def evaluate(self, js, arg=None):
+            if "let hud" in str(js):
+                return None
+            return {
+                "visible_captcha_reason": "",
+                "captcha_solved": False,
+                "has_otp_inputs": False,
+                "otp_filled_len": 0,
+                "skip_requested": False,
+                "mail_verified_clicked": False,
+                "visible_text_sample": "We sent an email to confirm your account.",
+                "buttons": [],
+                "links": [],
+                "fields": [],
+            }
+
+    class FakeContext:
+        def __init__(self):
+            self.pages = []
+            self.closed = []
+
+        def cookies(self, urls=None):
+            return [{"name": "SID", "value": "abc"}, {"name": "SAPISID", "value": "xyz"}]
+
+    ctx = FakeContext()
+    p1 = FakeMailPage("https://boards.straightdope.com/u/account-created", ctx)
+    ctx.pages.append(p1)
+    outcome, verified_page = _wait_for_mail_verification(
+        context=ctx,
+        page=p1,
+        target_domain="straightdope.com",
+        auth_email="rizemetricstool@gmail.com",
+        imap_password="",
+        task_label="Task #27",
+        skip_gated=False,
+        wait_seconds=15,
+    )
+    assert outcome == "verified"
+    assert verified_page.url == "https://boards.straightdope.com/u/activate-account/ok"
+    assert verified_page.brought is True
+
+    # 2. _close_extra_tabs preserves protected previous website tabs (never closes old site tabs)
+    class TrackPage:
+        def __init__(self, url):
+            self.url = url
+            self.was_closed = False
+
+        def close(self):
+            self.was_closed = True
+
+    old_site_tab = TrackPage("https://dropbox.com/register")
+    cur_site_tab = TrackPage("https://medium.com/")
+    blank_popup = TrackPage("about:blank")
+    ctx.pages = [old_site_tab, cur_site_tab, blank_popup]
+    kept = _close_extra_tabs(ctx, cur_site_tab, protected_pages={old_site_tab})
+    assert kept is cur_site_tab
+    assert old_site_tab.was_closed is False
+    assert blank_popup.was_closed is True
+
+    # 3. Google OAuth Hybrid: prefers Google when enabled & auto-clicks account chooser without SSO block
+    oauth_modal = {
+        "page_title": "Join Medium",
+        "h1": "Join Medium",
+        "fields": [],
+        "buttons": [
+            {"selector": "#btn_google", "type": "button", "text": "Sign up with Google"},
+            {"selector": "#btn_email", "type": "button", "text": "Sign up with email"},
+        ],
+        "links": [],
+    }
+    g_plan = plan_form_actions(oauth_modal, project_kit=kit, submission_type="Web 2.0 Blogs", prefer_google_oauth=True)
+    assert g_plan["mode"] == "CLICK_ELEMENT"
+    assert g_plan["nav_selector"] == "#btn_google"
+    assert g_plan["auth_screen"] == "GOOGLE_OAUTH"
+
+    chooser_dom = {
+        "page_title": "Sign in - Google Accounts",
+        "h1": "Choose an account",
+        "fields": [],
+        "buttons": [
+            {"selector": "#acc_rize", "type": "button", "text": "Rize Metrics Tool rizeMetricstool@gmail.com"},
+        ],
+        "links": [],
+    }
+    chooser_gate = detect_human_verification_gate("", "https://accounts.google.com/o/oauth2/v2/auth", "Sign in - Google Accounts", dom_snapshot=chooser_dom)
+    assert chooser_gate["gated"] is False
+    ch_plan = plan_form_actions(chooser_dom, project_kit=kit, submission_type="Web 2.0 Blogs", page_url="https://accounts.google.com/o/oauth2/v2/auth", prefer_google_oauth=True)
+    assert ch_plan["nav_selector"] == "#acc_rize"
+    assert ch_plan["auth_screen"] == "GOOGLE_OAUTH_CHOOSER"
+
+    # 4. _has_google_session_cookies detects active Google session
+    assert _has_google_session_cookies(ctx) is True

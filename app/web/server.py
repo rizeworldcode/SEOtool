@@ -7710,7 +7710,8 @@ def handle_web_request(
                     "error_message": "Invalid JSON request body.",
                 }
             camp_id = str(body.get("campaign_id") or "latest").strip()
-            count = reset_unfinished_agent_tasks(camp_id)
+            inc_sub = bool(body.get("include_submitted"))
+            count = reset_unfinished_agent_tasks(camp_id, include_submitted=inc_sub)
             return int(HTTPStatus.OK), "application/json; charset=utf-8", {
                 "status": "OK",
                 "reset_count": count,

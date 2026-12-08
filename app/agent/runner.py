@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import importlib
 import os
+import re
 import sys
 import time
 import webbrowser
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from rich.console import Console
@@ -32,10 +33,20 @@ from rich.panel import Panel
 from app.agent.dom_planner import (
     EMAIL_VERIFICATION_SENT_MARKERS,
     LOGIN_TO_SIGNUP_ERROR_MARKERS,
+    PLATFORM_POST_AUTH_PATHS,
     SIGNUP_TO_LOGIN_ERROR_MARKERS,
+    _match_select_option,
     detect_human_verification_gate,
+    detect_platform_family,
     is_logged_in_screen,
     plan_form_actions,
+)
+from app.agent.email_verifier import poll_inbox_for_verification
+from app.agent.site_playbooks import (
+    DEFAULT_PLAYBOOK_PATH,
+    get_site_playbook,
+    get_verified_password,
+    record_site_playbook,
 )
 from app.authority.submission_classifier import detect_submission_opportunity
 
@@ -77,6 +88,11 @@ DOM_EXTRACTION_JS = """
     return style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity || '1') > 0.05;
   }
 
+  let captchaSolved = false;
+  document.querySelectorAll('textarea[name="g-recaptcha-response"], textarea[name="h-captcha-response"], input[name="cf-turnstile-response"], input[name="g-recaptcha-response"], input[name="h-captcha-response"]').forEach(el => {
+    if ((el.value || '').trim().length > 10) captchaSolved = true;
+  });
+
   let visibleCaptchaReason = '';
   document.querySelectorAll('iframe, .cf-turnstile, .g-recaptcha, .h-captcha, altcha-widget').forEach(el => {
     if (visibleCaptchaReason || !isVisible(el)) return;
@@ -86,6 +102,8 @@ DOM_EXTRACTION_JS = """
     if (el.closest('.grecaptcha-badge')) return;
     if (src.includes('recaptcha/api2/bframe') && rect.width > 200 && rect.height > 200) {
       visibleCaptchaReason = 'Google reCAPTCHA image challenge visible';
+    } else if (captchaSolved) {
+      return;
     } else if (src.includes('recaptcha/api2/anchor') && rect.width >= 240 && rect.height >= 60) {
       visibleCaptchaReason = 'Google reCAPTCHA checkbox visible';
     } else if ((src.includes('challenges.cloudflare.com') || src.includes('cf-turnstile')) && rect.width >= 180 && rect.height >= 40) {
@@ -96,6 +114,31 @@ DOM_EXTRACTION_JS = """
       visibleCaptchaReason = 'Altcha verification visible';
     }
   });
+
+  let hasOtpInputs = false;
+  let otpFilledLen = 0;
+  let singleDigitOtpCount = 0;
+  let singleDigitFilled = 0;
+  document.querySelectorAll('input').forEach(el => {
+    if (el.id === 'lp-agent-hud' || el.closest('#lp-agent-hud')) return;
+    if (!isVisible(el) || el.disabled || el.readOnly) return;
+    const tp = (el.getAttribute('type') || 'text').toLowerCase();
+    if (['hidden', 'submit', 'button', 'checkbox', 'radio', 'file', 'password', 'email'].includes(tp)) return;
+    const desc = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('autocomplete') || '')).toLowerCase();
+    const maxLen = Number(el.getAttribute('maxlength') || 0);
+    const valLen = String(el.value || '').trim().length;
+    if (desc.includes('one-time-code') || /(?:^|[^a-z])(otp|verify.?code|verification.?code|security.?code|passcode|2fa|two.?factor|token)(?:[^a-z]|$)/i.test(desc)) {
+      hasOtpInputs = true;
+      otpFilledLen += valLen;
+    } else if (maxLen === 1) {
+      singleDigitOtpCount += 1;
+      singleDigitFilled += valLen;
+    }
+  });
+  if (singleDigitOtpCount >= 4) {
+    hasOtpInputs = true;
+    otpFilledLen += singleDigitFilled;
+  }
 
   const fields = [];
   document.querySelectorAll('input, textarea, select, [contenteditable="true"], [role="textbox"], [role="checkbox"]').forEach((el, i) => {
@@ -194,6 +237,11 @@ DOM_EXTRACTION_JS = """
     page_title: document.title || '',
     h1: h1El ? (h1El.innerText || '').trim().slice(0, 140) : '',
     visible_captcha_reason: visibleCaptchaReason,
+    captcha_solved: captchaSolved,
+    has_otp_inputs: hasOtpInputs,
+    otp_filled_len: otpFilledLen,
+    skip_requested: Boolean(window.__lpSkipTask),
+    mail_verified_clicked: Boolean(window.__lpMailVerified),
     visible_text_sample: bodySample,
     validation_errors: validationErrors.slice(0, 5),
     fields: fields,
@@ -235,21 +283,47 @@ SUBMISSION_SUCCESS_PHRASES = (
 )
 
 
-def _update_browser_hud(page: Any, title: str, detail: str, color: str = "#4f46e5") -> None:
+def _update_browser_hud(
+    page: Any,
+    title: str,
+    detail: str,
+    color: str = "#4f46e5",
+    show_skip: bool = False,
+    show_verified_btn: bool = False,
+) -> None:
     try:
         page.evaluate(
-            """([t, d, c]) => {
+            """([t, d, c, sk, vb]) => {
               let hud = document.getElementById('lp-agent-hud');
               if (!hud) {
                 hud = document.createElement('div');
                 hud.id = 'lp-agent-hud';
-                hud.style.cssText = 'position:fixed;top:12px;right:12px;z-index:2147483647;background:#0f172a;color:#f8fafc;padding:10px 14px;border-radius:12px;font-family:system-ui,-apple-system,sans-serif;font-size:12px;line-height:1.4;box-shadow:0 10px 25px rgba(0,0,0,0.35);border-left:4px solid ' + c + ';max-width:340px;pointer-events:none;';
+                hud.style.cssText = 'position:fixed;top:12px;right:12px;z-index:2147483647;background:#0f172a;color:#f8fafc;padding:10px 14px;border-radius:12px;font-family:system-ui,-apple-system,sans-serif;font-size:12px;line-height:1.4;box-shadow:0 10px 25px rgba(0,0,0,0.35);border-left:4px solid ' + c + ';max-width:380px;pointer-events:none;';
                 document.documentElement.appendChild(hud);
               }
               hud.style.borderLeftColor = c;
-              hud.innerHTML = '<div style="font-weight:700;color:#bef264;">🤖 ' + t + '</div><div style="color:#cbd5e1;margin-top:2px;">' + d + '</div>';
+              let actionsHtml = '';
+              if (vb || sk) {
+                actionsHtml = '<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;">';
+                if (vb) {
+                  actionsHtml += '<button id="lp-hud-verified-btn" type="button" style="pointer-events:auto;cursor:pointer;background:#16a34a;color:#ffffff;border:none;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700;">Mail Verified — Continue</button>';
+                }
+                if (sk) {
+                  actionsHtml += '<button id="lp-hud-skip-btn" type="button" style="pointer-events:auto;cursor:pointer;background:#334155;color:#f8fafc;border:1px solid #475569;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:600;">Skip Site</button>';
+                }
+                actionsHtml += '</div>';
+              }
+              hud.innerHTML = '<div style="font-weight:700;color:#bef264;">🤖 ' + t + '</div><div style="color:#cbd5e1;margin-top:2px;">' + d + '</div>' + actionsHtml;
+              const vBtn = document.getElementById('lp-hud-verified-btn');
+              if (vBtn) {
+                vBtn.onclick = () => { window.__lpMailVerified = true; };
+              }
+              const sBtn = document.getElementById('lp-hud-skip-btn');
+              if (sBtn) {
+                sBtn.onclick = () => { window.__lpSkipTask = true; };
+              }
             }""",
-            [title[:80], detail[:140], color],
+            [title[:80], detail[:170], color, bool(show_skip), bool(show_verified_btn)],
         )
     except Exception:
         pass
@@ -342,10 +416,10 @@ class AgentApiClient:
         resp.raise_for_status()
         return resp.json()
 
-    def reset_unfinished(self, campaign_id: str) -> Dict[str, Any]:
+    def reset_unfinished(self, campaign_id: str, include_submitted: bool = False) -> Dict[str, Any]:
         resp = self.http.post(
             f"{self.base_url}/api/agent/reset-tasks",
-            json={"campaign_id": campaign_id},
+            json={"campaign_id": campaign_id, "include_submitted": bool(include_submitted)},
         )
         resp.raise_for_status()
         return resp.json()
@@ -374,15 +448,223 @@ class AgentApiClient:
         return resp.json()
 
 
+AUTH_PROBE_PATHS: tuple[str, ...] = (
+    "/register",
+    "/signup",
+    "/sign-up",
+    "/create-account",
+    "/users/sign_up",
+    "/account/register",
+    "/login",
+    "/sign-in",
+    "/users/sign_in",
+    "/account/login",
+    "/post-ad",
+    "/submit-site",
+)
+
+
+def _find_otp_submit_selector(snap: Dict[str, Any]) -> Optional[str]:
+    """Find the most likely Verify / Continue / Submit button on an OTP screen."""
+    buttons = snap.get("buttons") or []
+    for kw in ("verify", "confirm", "continue", "submit", "next", "sign in", "log in", "complete"):
+        for b in buttons:
+            btxt = str(b.get("text") or "").lower().strip()
+            bsel = str(b.get("selector") or "").strip()
+            if bsel and kw in btxt and not any(bad in btxt for bad in ("resend", "cancel", "back", "change")):
+                return bsel
+    for b in buttons:
+        bsel = str(b.get("selector") or "").strip()
+        if bsel and str(b.get("type") or "").lower() == "submit":
+            return bsel
+    return None
+
+
+def _probe_direct_auth_url(
+    context: Any,
+    page: Any,
+    current_url: str,
+    tried_origins: Set[str],
+) -> Optional[str]:
+    """
+    When homepage lacks visible auth links (or menu is hidden in JS drawer),
+    quickly probe common auth/register/login paths on the same origin.
+    """
+    parsed = urlsplit(current_url)
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    if origin in tried_origins:
+        return None
+    tried_origins.add(origin)
+
+    cur_norm = current_url.rstrip("/")
+    req_ctx = getattr(context, "request", None)
+    if req_ctx is None:
+        return None
+
+    candidates: List[str] = []
+    # If started on a non-auth subpage (e.g. heyzine.com/flip-book/123), try site homepage first!
+    if parsed.path not in ("", "/"):
+        candidates.append(f"{origin}/")
+    candidates.extend(f"{origin}{rel_path}" for rel_path in AUTH_PROBE_PATHS)
+
+    for cand in candidates:
+        if cand.rstrip("/") == cur_norm:
+            continue
+        try:
+            resp = req_ctx.get(cand, timeout=3200)
+            if resp.status >= 400:
+                continue
+            final_u = str(resp.url or cand)
+            if final_u.rstrip("/") == cur_norm:
+                continue
+            body_low = (resp.text() or "")[:40_000].lower()
+            is_spa_shell = any(tok in body_low for tok in ('id="root"', 'id="app"', 'id="__next"', "window.__", "<script"))
+            has_auth_hint = any(
+                tok in body_low
+                for tok in (
+                    'type="password"', "type='password'", 'type="email"', "type='email'",
+                    "create account", "sign in", "log in", "register", "sign up",
+                )
+            )
+            if ("<input" in body_low and has_auth_hint) or (cand != f"{origin}/" and is_spa_shell):
+                return final_u
+        except Exception:
+            continue
+    return None
+
+
+def _probe_post_auth_dashboard_url(
+    context: Any,
+    current_url: str,
+    platform_family: str,
+    tried_post_origins: Set[str],
+    playbook_profile_url: str = "",
+) -> Optional[str]:
+    """When logged in on a homepage/dashboard without visible Edit Profile CTA, probe platform profile/post URLs."""
+    parsed = urlsplit(current_url)
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    if origin in tried_post_origins:
+        return None
+    tried_post_origins.add(origin)
+
+    cur_norm = current_url.rstrip("/")
+    candidates: List[str] = []
+    if playbook_profile_url and playbook_profile_url.rstrip("/") != cur_norm:
+        candidates.append(playbook_profile_url)
+    for rel in PLATFORM_POST_AUTH_PATHS.get(platform_family, PLATFORM_POST_AUTH_PATHS["generic"]):
+        candidates.append(f"{origin}{rel}")
+
+    req_ctx = getattr(context, "request", None)
+    if req_ctx is None:
+        return None
+
+    for cand in candidates:
+        if cand.rstrip("/") == cur_norm:
+            continue
+        try:
+            resp = req_ctx.get(cand, timeout=3200)
+            if resp.status >= 400:
+                continue
+            final_u = str(resp.url or cand)
+            if final_u.rstrip("/") == cur_norm:
+                continue
+            body_low = (resp.text() or "")[:40_000].lower()
+            if "<input" in body_low or "<textarea" in body_low:
+                if any(k in body_low for k in ("website", "homepage", "about", "bio", "signature", "profile", "title", "description")):
+                    return final_u
+        except Exception:
+            continue
+    return None
+
+
+def _fill_otp_code_in_page(page: Any, otp_code: str) -> bool:
+    """Fill extracted OTP digits into either one OTP box or multi-digit 1-char boxes."""
+    if not otp_code:
+        return False
+    try:
+        return bool(
+            page.evaluate(
+                """(code) => {
+                  const isVis = (el) => {
+                    const r = el.getBoundingClientRect();
+                    return r.width >= 4 && r.height >= 4;
+                  };
+                  const inputs = Array.from(document.querySelectorAll('input')).filter(el => {
+                    if (!isVis(el) || el.disabled || el.readOnly) return false;
+                    const tp = (el.getAttribute('type') || 'text').toLowerCase();
+                    return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file', 'password', 'email'].includes(tp);
+                  });
+                  const oneDigit = inputs.filter(el => Number(el.getAttribute('maxlength') || 0) === 1);
+                  if (oneDigit.length >= code.length && code.length >= 4) {
+                    for (let i = 0; i < code.length; i++) {
+                      oneDigit[i].value = code[i];
+                      oneDigit[i].dispatchEvent(new Event('input', { bubbles: true }));
+                      oneDigit[i].dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                    return true;
+                  }
+                  const target = inputs.find(el => {
+                    const d = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('autocomplete') || '')).toLowerCase();
+                    return d.includes('one-time-code') || /(otp|code|pin|2fa|token)/i.test(d);
+                  }) || inputs[0];
+                  if (!target) return false;
+                  target.value = code;
+                  target.dispatchEvent(new Event('input', { bubbles: true }));
+                  target.dispatchEvent(new Event('change', { bubbles: true }));
+                  return true;
+                }""",
+                otp_code,
+            )
+        )
+    except Exception:
+        return False
+
+
 def _wait_or_prompt_on_gate(
     page: Any,
     gate: Dict[str, Any],
     task_label: str,
     interactive: bool,
-    gate_wait_seconds: int = 12,
+    skip_gated: bool = False,
+    gate_wait_seconds: int = 600,
+    target_domain: str = "",
+    auth_email: str = "",
+    imap_password: str = "",
 ) -> str:
     reason = str(gate.get("reason") or "Verification required")
-    if gate.get("gate_type") == "SSO_LOGIN_WALL" and not interactive:
+    gate_type = str(gate.get("gate_type") or "")
+
+    # Fast unattended skip mode when user explicitly passed `--skip-gated`
+    if skip_gated:
+        if gate_type == "SSO_LOGIN_WALL":
+            return "defer"
+        short_deadline = time.time() + 12
+        console.print(f"[yellow]⏸ {reason} — waiting 12s before auto-advancing (--skip-gated)...[/yellow]")
+        while time.time() < short_deadline:
+            rem = max(1, int(short_deadline - time.time()))
+            _update_browser_hud(
+                page,
+                task_label,
+                f"{reason}. Complete in {rem}s or auto-advancing...",
+                color="#f59e0b",
+                show_skip=True,
+            )
+            page.wait_for_timeout(1500)
+            try:
+                snap = page.evaluate(DOM_EXTRACTION_JS)
+                if snap.get("skip_requested"):
+                    page.evaluate("() => { window.__lpSkipTask = false; }")
+                    return "skip"
+                g = detect_human_verification_gate("", page.url, page.title(), dom_snapshot=snap)
+                if not g["gated"]:
+                    console.print("[green]✓ Verification cleared — resuming automation![/green]")
+                    return "cleared"
+            except Exception:
+                break
         return "defer"
 
     if interactive and sys.stdin.isatty():
@@ -401,25 +683,107 @@ def _wait_or_prompt_on_gate(
             return "done"
         return "cleared"
 
-    console.print(f"[yellow]⏸ {reason} — waiting {gate_wait_seconds}s for optional manual click before auto-advancing...[/yellow]")
+    # Wait-Until-Done Auto-Resume Mode:
+    # Polls Chrome every ~0.9s for CAPTCHA tick, Cloudflare clearance, Google SSO redirect, or OTP input completion!
+    console.print(
+        f"[bold yellow]⏸ Waiting for manual work in Chrome:[/bold yellow] {reason} "
+        f"(Auto-resumes immediately once finished; click 'Skip Site' in HUD to skip)"
+    )
     deadline = time.time() + gate_wait_seconds
+    last_otp_len = 0
+    otp_stable_ticks = 0
+    otp_auto_submitted = False
+    last_imap_poll_ts = 0.0
+    imap_active = bool((imap_password or os.environ.get("LP_IMAP_PASSWORD", "")).strip() and target_domain and gate_type == "OTP_OR_EMAIL_VERIFY")
+
     while time.time() < deadline:
         rem = max(1, int(deadline - time.time()))
         _update_browser_hud(
             page,
             task_label,
-            f"{reason}. Click manually in {rem}s or auto-advancing...",
+            f"MANUAL STEP: {reason}. Complete in Chrome — auto-resumes! ({rem}s)",
             color="#f59e0b",
+            show_skip=True,
         )
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(900)
+        if imap_active and (time.time() - last_imap_poll_ts) >= 4.5:
+            last_imap_poll_ts = time.time()
+            inbox_hit = poll_inbox_for_verification(
+                target_domain=target_domain,
+                email_addr=auth_email,
+                imap_password=imap_password,
+            )
+            if inbox_hit.get("otp_code"):
+                if _fill_otp_code_in_page(page, str(inbox_hit["otp_code"])):
+                    console.print(f"  [bold green]↳ Auto-filled OTP {inbox_hit['otp_code']} from inbox![/bold green]")
+            elif inbox_hit.get("verify_url"):
+                console.print(f"  [bold green]↳ Opening email verification link from inbox...[/bold green]")
+                if _navigate_resilient(page, str(inbox_hit["verify_url"]), ""):
+                    return "cleared"
         try:
             snap = page.evaluate(DOM_EXTRACTION_JS)
-            g = detect_human_verification_gate("", page.url, page.title(), dom_snapshot=snap)
-            if not g["gated"]:
-                console.print("[green]✓ Verification cleared — resuming automation![/green]")
-                return "cleared"
         except Exception:
-            break
+            # Page mid-navigation after user clicked/submitted in Chrome — wait briefly & retry!
+            page.wait_for_timeout(1200)
+            try:
+                snap = page.evaluate(DOM_EXTRACTION_JS)
+            except Exception:
+                continue
+
+        if snap.get("skip_requested"):
+            try:
+                page.evaluate("() => { window.__lpSkipTask = false; }")
+            except Exception:
+                pass
+            console.print("[yellow]⏭ Skipped via Chrome HUD button -> advancing to next URL[/yellow]")
+            return "skip"
+
+        cur_otp_len = int(snap.get("otp_filled_len") or 0)
+        if cur_otp_len >= 4 and not otp_auto_submitted:
+            if cur_otp_len == last_otp_len:
+                otp_stable_ticks += 1
+            else:
+                last_otp_len = cur_otp_len
+                otp_stable_ticks = 0
+
+            # Once OTP digits stay stable for ~1.8s (2 ticks), auto-click Verify/Continue if still on OTP page
+            if otp_stable_ticks >= 2:
+                verify_sel = _find_otp_submit_selector(snap)
+                url_before_otp = page.url
+                clicked_otp_btn = False
+                if verify_sel:
+                    try:
+                        _highlight_element(page, verify_sel)
+                        page.locator(verify_sel).first.click(timeout=3500)
+                        clicked_otp_btn = True
+                    except Exception:
+                        clicked_otp_btn = False
+                if not clicked_otp_btn:
+                    try:
+                        page.keyboard.press("Enter")
+                        clicked_otp_btn = True
+                    except Exception:
+                        pass
+                otp_auto_submitted = True
+                if clicked_otp_btn:
+                    console.print("  [green]↳ OTP detected — auto-submitted verification code, waiting for navigation...[/green]")
+                    page.wait_for_timeout(2200)
+                    try:
+                        snap = page.evaluate(DOM_EXTRACTION_JS)
+                    except Exception:
+                        pass
+                    if page.url != url_before_otp:
+                        console.print("[bold green]✓ OTP verified — resuming automation automatically![/bold green]")
+                        return "cleared"
+
+        try:
+            g = detect_human_verification_gate("", page.url, page.title(), dom_snapshot=snap)
+        except Exception:
+            continue
+        if not g["gated"]:
+            console.print("[bold green]✓ Manual verification completed — resuming automation automatically![/bold green]")
+            return "cleared"
+
     return "defer"
 
 
@@ -453,17 +817,158 @@ def _navigate_resilient(page: Any, primary_url: str, fallback_url: str) -> bool:
     return False
 
 
-def _close_extra_tabs(context: Any, main_page: Any) -> Any:
+def _has_google_session_cookies(context: Any) -> bool:
+    """Detect whether the persistent Chrome profile already has an active Google session."""
+    try:
+        cookies = context.cookies(["https://accounts.google.com", "https://google.com"])
+        names = {str(c.get("name") or "") for c in (cookies or [])}
+        return bool(names & {"SID", "SAPISID", "APISID", "__Secure-1PSID", "__Secure-3PSID"})
+    except Exception:
+        return False
+
+
+def _wait_for_mail_verification(
+    context: Any,
+    page: Any,
+    target_domain: str,
+    auth_email: str,
+    imap_password: str,
+    task_label: str,
+    skip_gated: bool = False,
+    wait_seconds: int = 900,
+) -> tuple[str, Any]:
+    """
+    Wait on an email-verification / confirmation screen WITHOUT moving to the next website.
+    Monitors:
+      1) IMAP inbox (if configured) to automatically open activation link or fill OTP.
+      2) New tabs opened in Chrome when user clicks the verification link in Gmail.
+      3) Current tab navigation / login transition / email-confirmed text.
+      4) Chrome HUD 'Mail Verified — Continue' or 'Skip Site' buttons.
+    """
+    if skip_gated:
+        return ("defer", page)
+
+    dom_clean = str(target_domain or "").lower().removeprefix("www.")
+    dom_root = dom_clean.split(".")[0] if dom_clean else ""
+    existing_pages = set(getattr(context, "pages", []) or [])
+    start_url = page.url
+    last_imap_ts = 0.0
+    deadline = time.time() + wait_seconds
+
+    console.print(
+        f"[bold yellow]⏸ Waiting for email verification on {dom_clean} ({auth_email})[/bold yellow] — "
+        "will NOT advance to next website until verified (click verification link in Gmail or click 'Mail Verified — Continue' in HUD)."
+    )
+
+    verified_phrases = (
+        "email verified",
+        "email has been verified",
+        "account activated",
+        "successfully verified",
+        "your account is now active",
+        "thank you for verifying",
+        "email confirmed",
+    )
+
+    while time.time() < deadline:
+        rem = max(1, int(deadline - time.time()))
+        _update_browser_hud(
+            page,
+            task_label,
+            f"Verify email sent to {auth_email}. Click verify link in Gmail, or click 'Mail Verified' below ({rem}s)",
+            color="#f59e0b",
+            show_skip=True,
+            show_verified_btn=True,
+        )
+        page.wait_for_timeout(1000)
+
+        # 1. Optional IMAP Inbox polling
+        if (imap_password or os.environ.get("LP_IMAP_PASSWORD", "").strip()) and (time.time() - last_imap_ts) >= 4.5:
+            last_imap_ts = time.time()
+            inbox_hit = poll_inbox_for_verification(dom_clean, email_addr=auth_email, imap_password=imap_password)
+            if inbox_hit.get("verify_url"):
+                console.print("  [bold green]↳ Activation link found in inbox — opening automatically![/bold green]")
+                if _navigate_resilient(page, str(inbox_hit["verify_url"]), ""):
+                    page.wait_for_timeout(2000)
+                    return ("verified", page)
+            elif inbox_hit.get("otp_code"):
+                if _fill_otp_code_in_page(page, str(inbox_hit["otp_code"])):
+                    console.print(f"  [bold green]↳ Auto-filled OTP {inbox_hit['otp_code']} from inbox![/bold green]")
+                    return ("verified", page)
+
+        # 2. Detect newly opened same-domain verification tab in Chrome (e.g. clicked link inside Gmail tab!)
+        try:
+            for p in list(getattr(context, "pages", []) or []):
+                if p in existing_pages or p == page:
+                    continue
+                pu = str(getattr(p, "url", "") or "").lower()
+                if not pu or pu.startswith("about:"):
+                    continue
+                if "mail.google.com" in pu or "accounts.google.com" in pu:
+                    continue
+                if (dom_clean and dom_clean in pu) or (dom_root and len(dom_root) >= 3 and dom_root in pu):
+                    console.print(f"  [bold green]↳ Detected verified activation tab ({p.url}) — resuming automation![/bold green]")
+                    try:
+                        p.bring_to_front()
+                    except Exception:
+                        pass
+                    p.wait_for_timeout(1800)
+                    return ("verified", p)
+        except Exception:
+            pass
+
+        # 3. Inspect current page & HUD clicks
+        try:
+            snap = page.evaluate(DOM_EXTRACTION_JS)
+        except Exception:
+            page.wait_for_timeout(1000)
+            continue
+
+        if snap.get("skip_requested"):
+            try:
+                page.evaluate("() => { window.__lpSkipTask = false; }")
+            except Exception:
+                pass
+            return ("skip", page)
+
+        if snap.get("mail_verified_clicked"):
+            try:
+                page.evaluate("() => { window.__lpMailVerified = false; }")
+            except Exception:
+                pass
+            console.print("[bold green]✓ Mail Verified clicked — continuing forward![/bold green]")
+            return ("verified", page)
+
+        vis_low = str(snap.get("visible_text_sample") or "").lower()
+        if any(vp in vis_low for vp in verified_phrases):
+            console.print("[bold green]✓ Email verification confirmed on page — continuing forward![/bold green]")
+            return ("verified", page)
+        if page.url != start_url and not any(tok in vis_low for tok in EMAIL_VERIFICATION_SENT_MARKERS):
+            console.print("[bold green]✓ Redirected after mail verification — continuing forward![/bold green]")
+            return ("verified", page)
+        if is_logged_in_screen(snap, page_url=page.url):
+            console.print("[bold green]✓ Logged in after email verification — continuing forward![/bold green]")
+            return ("verified", page)
+
+    return ("defer", page)
+
+
+def _close_extra_tabs(context: Any, main_page: Any, protected_pages: Optional[Set[Any]] = None) -> Any:
+    """Return active page while preserving ALL previously opened website tabs (protected_pages)."""
     pages = list(context.pages)
     if not pages:
         return context.new_page()
-    keep = main_page if main_page in pages else pages[0]
+    keep = main_page if main_page in pages else pages[-1]
+    prot = protected_pages or set()
     for p in pages:
-        if p != keep:
-            try:
-                p.close()
-            except Exception:
-                pass
+        if p != keep and p not in prot:
+            pu = str(getattr(p, "url", "") or "").lower()
+            # Only clean up stray empty popup windows; keep user/site tabs intact!
+            if pu in ("", "about:blank"):
+                try:
+                    p.close()
+                except Exception:
+                    pass
     return keep
 
 
@@ -484,18 +989,34 @@ def _execute_single_task_playwright(
     task: Dict[str, Any],
     project_kit: Dict[str, Any],
     interactive: bool = False,
+    skip_gated: bool = False,
     confirm_before_submit: bool = False,
+    imap_password: str = "",
+    prefer_google_oauth: bool = False,
+    playbook_path: str = DEFAULT_PLAYBOOK_PATH,
 ) -> Any:
+    pre_task_pages = set(getattr(context, "pages", []) or [])
     task_id = task["task_id"]
     target_url = str(task.get("target_url") or "")
     sub_type = str(task.get("submission_type") or "Profile Creation")
     action_url = str(task.get("action_url") or target_url)
+    domain_name = str(task.get("domain_name") or target_url)
 
     if target_url:
         upgraded = detect_submission_opportunity(target_url, fetch_live=False)
         if upgraded.get("primary_type") and upgraded["primary_type"] != "Editorial / Outreach Only":
             sub_type = str(upgraded["primary_type"])
             action_url = str(upgraded.get("action_url") or target_url)
+
+    playbook = get_site_playbook(domain_name, playbook_path=playbook_path)
+    effective_kit = dict(project_kit or {})
+    auth_email = str(effective_kit.get("contact_email") or "").strip()
+    saved_pwd = get_verified_password(domain_name, auth_email, playbook_path=playbook_path)
+    if saved_pwd and not effective_kit.get("_explicit_password_override"):
+        effective_kit["signup_password"] = saved_pwd
+    # If homepage only, jump straight to learned winning auth_url when available
+    if playbook.get("auth_url") and urlsplit(action_url).path in ("", "/"):
+        action_url = str(playbook["auth_url"])
 
     if any(ro in target_url.lower() for ro in ("acrobat.adobe.com/id/", "drive.google.com/file/", "dropbox.com/s/")):
         _safe_api_update(
@@ -507,7 +1028,7 @@ def _execute_single_task_playwright(
         console.print(f"[dim]⏭ Skipped read-only viewer URL: {target_url}[/dim]")
         return page
 
-    task_label = f"Task #{task.get('order_index')} • {task.get('domain_name')}"
+    task_label = f"Task #{task.get('order_index')} • {domain_name}"
     console.print(
         f"\n[bold cyan]▶ {task_label}[/bold cyan] — [bold]{action_url}[/bold] ([magenta]{sub_type}[/magenta] | DA {task.get('lp_da_display')})"
     )
@@ -523,6 +1044,8 @@ def _execute_single_task_playwright(
         return page
 
     clicked_signatures: Set[str] = set()
+    tried_probe_origins: Set[str] = set()
+    tried_post_origins: Set[str] = set()
     submitted_form_attempts: Dict[str, int] = {}
     username_attempt = 0
     form_advanced_after_submit = False
@@ -531,14 +1054,18 @@ def _execute_single_task_playwright(
     last_validation_err = ""
     pending_auth_switch = ""
     switched_auth_count = 0
+    captcha_gate_hits = 0
+    platform_family = str(playbook.get("platform_family") or "generic")
+    last_auth_url = ""
+    last_backlink_url = ""
 
-    for step_num in range(1, 9):
+    for step_num in range(1, 17):
         try:
             page.evaluate(COOKIE_DISMISS_JS)
         except Exception:
             pass
 
-        _update_browser_hud(page, task_label, f"Step {step_num}/8 ({sub_type}) — Checking auth & forms...")
+        _update_browser_hud(page, task_label, f"Step {step_num}/16 ({sub_type}) — Checking auth & forms...")
         snapshot = _wait_for_spa_hydration(page, max_wait_ms=3800 if step_num <= 2 else 2200)
         title_now = snapshot.get("page_title") or ""
         val_errors = snapshot.get("validation_errors") or []
@@ -548,22 +1075,72 @@ def _execute_single_task_playwright(
         if val_errors:
             last_validation_err = val_errors[0]
 
-        # Detect email verification link sent screen right after Signup submit!
+        # Detect email verification link sent screen right after Signup submit -> wait until verified, then continue forward!
         if form_advanced_after_submit and any(tok in vis_low for tok in EMAIL_VERIFICATION_SENT_MARKERS) and not (snapshot.get("fields") or []):
-            email_used = project_kit.get("contact_email") or "campaign email"
-            _update_browser_hud(page, task_label, f"✓ Signed up! Verify link sent to {email_used}", color="#16a34a")
+            email_used = effective_kit.get("contact_email") or "campaign email"
             _safe_api_update(
                 api, campaign_id, task_id,
                 status="NEEDS_USER_ACTION",
                 submitted_backlink_url=page.url,
-                notes=f"Account created with {email_used} — verify inbox link, then re-run to auto-login & add backlink",
-                log_line=f"Signup succeeded; verification email sent to {email_used}",
+                notes=f"Waiting for email verification link ({email_used})",
+                log_line=f"Signup succeeded; waiting for email verification ({email_used})",
             )
+            mv_outcome, page = _wait_for_mail_verification(
+                context=context,
+                page=page,
+                target_domain=domain_name,
+                auth_email=email_used,
+                imap_password=imap_password,
+                task_label=task_label,
+                skip_gated=skip_gated,
+            )
+            if mv_outcome == "verified":
+                submitted_form_attempts.clear()
+                form_advanced_after_submit = True
+                # If still sitting on static 'check your email' screen after manual confirm, jump to login/root to continue!
+                try:
+                    post_mv_snap = _wait_for_spa_hydration(page, max_wait_ms=1800)
+                    post_mv_vis = str(post_mv_snap.get("visible_text_sample") or "").lower()
+                    if any(tok in post_mv_vis for tok in EMAIL_VERIFICATION_SENT_MARKERS) and not (post_mv_snap.get("fields") or []) and not is_logged_in_screen(post_mv_snap, page.url):
+                        login_dest = last_auth_url or f"https://{domain_name}/login"
+                        _navigate_resilient(page, login_dest, f"https://{domain_name}/")
+                except Exception:
+                    pass
+                continue
+            if mv_outcome == "skip":
+                _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped during mail verification", log_line="Skipped by user")
+                return _close_extra_tabs(context, page, pre_task_pages)
+            _update_browser_hud(page, task_label, f"✓ Signed up! Verify link sent to {email_used}", color="#16a34a")
             console.print(f"[bold green]✓ SIGNED UP (Verify Inbox):[/bold green] Confirmation sent to {email_used}")
-            return _close_extra_tabs(context, page)
+            return _close_extra_tabs(context, page, pre_task_pages)
 
         gate = detect_human_verification_gate("", page.url, title_now, dom_snapshot=snapshot)
-        if gate["gated"]:
+        defer_inline_captcha_until_filled = False
+        if gate["gated"] and gate.get("gate_type") == "CAPTCHA":
+            pre_plan = plan_form_actions(
+                snapshot,
+                project_kit=effective_kit,
+                submission_type=sub_type,
+                already_registered=authenticated_ok or form_advanced_after_submit,
+                clicked_signatures=clicked_signatures,
+                username_attempt=username_attempt,
+                page_url=page.url,
+                force_auth_switch=pending_auth_switch,
+                prefer_google_oauth=prefer_google_oauth,
+            )
+            if pre_plan.get("mode") == "FILL_AND_SUBMIT" and any(
+                f.get("action") != "noop_already_filled" for f in (pre_plan.get("fills") or [])
+            ):
+                defer_inline_captcha_until_filled = True
+
+        if gate["gated"] and not defer_inline_captcha_until_filled:
+            if gate.get("gate_type") == "CAPTCHA":
+                captcha_gate_hits += 1
+                if captcha_gate_hits > 2:
+                    msg = f"Form rejected / CAPTCHA kept resetting after {captcha_gate_hits - 1} attempts"
+                    _safe_api_update(api, campaign_id, task_id, status="NEEDS_USER_ACTION", submitted_backlink_url=page.url, notes=msg, log_line=msg)
+                    console.print(f"[yellow]⏭ Stopped #{task.get('order_index')} ({msg}) -> next URL[/yellow]")
+                    return _close_extra_tabs(context, page)
             _safe_api_update(
                 api, campaign_id, task_id,
                 status="NEEDS_USER_ACTION",
@@ -571,51 +1148,90 @@ def _execute_single_task_playwright(
                 notes=gate["reason"],
                 log_line=f"Step {step_num}: {gate['reason']}",
             )
-            outcome = _wait_or_prompt_on_gate(page, gate, task_label, interactive=interactive)
+            outcome = _wait_or_prompt_on_gate(
+                page,
+                gate,
+                task_label,
+                interactive=interactive,
+                skip_gated=skip_gated,
+                target_domain=domain_name,
+                auth_email=auth_email,
+                imap_password=imap_password,
+            )
             if outcome == "defer":
                 console.print(f"[yellow]⏭ Deferred #{task.get('order_index')} ({gate['reason']}) -> advancing to next URL[/yellow]")
-                return _close_extra_tabs(context, page)
+                return _close_extra_tabs(context, page, pre_task_pages)
             if outcome == "skip":
                 _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped at verification gate", log_line="Skipped by user")
-                return _close_extra_tabs(context, page)
+                return _close_extra_tabs(context, page, pre_task_pages)
             if outcome == "done":
                 _safe_api_update(api, campaign_id, task_id, status="SUBMITTED", submitted_backlink_url=page.url, notes="Submitted manually", log_line="Marked submitted by user")
-                return _close_extra_tabs(context, page)
-            snapshot = _wait_for_spa_hydration(page, max_wait_ms=2000)
+                return _close_extra_tabs(context, page, pre_task_pages)
+            # Manual gate was completed: reset form retry counters only on first clearance to avoid infinite CAPTCHA loops
+            if captcha_gate_hits <= 1:
+                submitted_form_attempts.clear()
+            form_advanced_after_submit = True
+            snapshot = _wait_for_spa_hydration(page, max_wait_ms=2200)
+            title_now = snapshot.get("page_title") or ""
+            vis_low = str(snapshot.get("visible_text_sample") or "").lower()
 
-        # Track whether user is now authenticated
-        if form_advanced_after_submit and is_logged_in_screen(snapshot, page_url=page.url):
+        detected_fam = detect_platform_family(snapshot, page_url=page.url)
+        if detected_fam != "generic":
+            platform_family = detected_fam
+
+        # Track whether user is now authenticated (including persistent Chrome cookies or cleared SSO/OTP)
+        if is_logged_in_screen(snapshot, page_url=page.url):
             if not authenticated_ok:
                 authenticated_ok = True
-                console.print(f"  [bold green]↳ Step {step_num}: Auth Succeeded (Logged In)[/bold green] on {page.url}")
+                console.print(f"  [bold green]↳ Step {step_num}: Auth Succeeded (Logged In | {platform_family})[/bold green] on {page.url}")
+                record_site_playbook(
+                    domain_name,
+                    platform_family=platform_family,
+                    auth_url=last_auth_url or None,
+                    verified_email=auth_email,
+                    verified_password=str(effective_kit.get("signup_password") or ""),
+                    playbook_path=playbook_path,
+                )
             try:
-                if _verify_live_backlink_in_html(page.content(), project_kit):
+                if _verify_live_backlink_in_html(page.content(), effective_kit):
                     _update_browser_hud(page, task_label, "✓ Live backlink verified!", color="#22c55e")
                     _safe_api_update(
                         api, campaign_id, task_id,
                         status="LIVE_VERIFIED",
                         submitted_backlink_url=page.url,
                         notes=f"Live backlink verified on {page.url}",
-                        log_line=f"Verified live link to {project_kit.get('project_url')} on {page.url}",
+                        log_line=f"Verified live link to {effective_kit.get('project_url')} on {page.url}",
+                    )
+                    record_site_playbook(
+                        domain_name,
+                        platform_family=platform_family,
+                        auth_url=last_auth_url or None,
+                        profile_or_submit_url=last_backlink_url or page.url,
+                        last_status="LIVE_VERIFIED",
+                        succeeded=True,
+                        playbook_path=playbook_path,
                     )
                     console.print(f"[bold green]✓ LIVE VERIFIED:[/bold green] {page.url}")
-                    return _close_extra_tabs(context, page)
+                    return _close_extra_tabs(context, page, pre_task_pages)
             except Exception:
                 pass
 
         plan = plan_form_actions(
             snapshot,
-            project_kit=project_kit,
+            project_kit=effective_kit,
             submission_type=sub_type,
             already_registered=authenticated_ok or form_advanced_after_submit,
             clicked_signatures=clicked_signatures,
             username_attempt=username_attempt,
             page_url=page.url,
             force_auth_switch=pending_auth_switch,
+            prefer_google_oauth=prefer_google_oauth,
         )
         pending_auth_switch = ""
         mode = plan.get("mode")
         auth_screen = plan.get("auth_screen") or "LANDING"
+        if auth_screen in ("LOGIN", "SIGNUP", "AUTH_EMAIL_STEP"):
+            last_auth_url = page.url
 
         if mode == "NEEDS_USER_FILE":
             _safe_api_update(
@@ -626,7 +1242,7 @@ def _execute_single_task_playwright(
                 log_line=plan["reason"],
             )
             console.print(f"[yellow]⏭ #{task.get('order_index')} requires media file upload — advancing[/yellow]")
-            return _close_extra_tabs(context, page)
+            return _close_extra_tabs(context, page, pre_task_pages)
 
         if mode in ("CLICK_LINK", "CLICK_ELEMENT"):
             target_info = plan.get("target") or {}
@@ -656,6 +1272,14 @@ def _execute_single_task_playwright(
                 if len(context.pages) > prev_pages_len:
                     page = context.pages[-1]
                     page.wait_for_timeout(1200)
+                if "#google_vignette" in page.url and nav_href:
+                    # Google Vignette ad overlay intercepted the click — dismiss & open real href directly
+                    try:
+                        page.keyboard.press("Escape")
+                        page.wait_for_timeout(500)
+                    except Exception:
+                        pass
+                    _navigate_resilient(page, urljoin(page.url.split("#")[0], nav_href), "")
                 continue
             break
 
@@ -686,12 +1310,14 @@ def _execute_single_task_playwright(
                         log_line=f"Stopped repeating {auth_screen} form on {page.url}: {reason_msg}",
                     )
                     console.print(f"[yellow]⏭ Stopped {auth_screen} form #{task.get('order_index')} ({reason_msg[:85]}) -> next URL[/yellow]")
-                    return _close_extra_tabs(context, page)
+                    return _close_extra_tabs(context, page, pre_task_pages)
 
             submitted_form_attempts[fp_key] = prev_tries + 1
             filled_purposes = []
             last_filled_sel = ""
 
+            had_select_action = False
+            handled_select_selectors: Set[str] = set()
             for item in plan["fills"]:
                 sel = item["selector"]
                 act = item["action"]
@@ -710,6 +1336,8 @@ def _execute_single_task_playwright(
                         _highlight_element(page, sel)
                         page.locator(sel).first.select_option(val, timeout=3500)
                         filled_purposes.append(purpose)
+                        handled_select_selectors.add(sel)
+                        had_select_action = True
                     elif act == "check":
                         _highlight_element(page, sel)
                         loc = page.locator(sel).first
@@ -721,10 +1349,46 @@ def _execute_single_task_playwright(
                     elif act == "upload":
                         page.locator(sel).first.set_input_files(val, timeout=5000)
                         filled_purposes.append(purpose)
-                    if purpose == "project_url":
+                    proj_dom = str(effective_kit.get("domain_name") or "").lower().strip()
+                    if purpose == "project_url" or (
+                        purpose in ("short_bio", "description")
+                        and proj_dom
+                        and proj_dom in str(val).lower()
+                    ):
                         placed_project_url = True
+                        last_backlink_url = page.url
                 except Exception:
                     continue
+
+            # Handle cascading AJAX dropdowns (e.g. Category -> Subcategory, Country -> State -> City) before submit!
+            if had_select_action:
+                for _ in range(2):
+                    page.wait_for_timeout(700)
+                    try:
+                        dyn_snap = page.evaluate(DOM_EXTRACTION_JS)
+                    except Exception:
+                        break
+                    newly_selected = False
+                    cat_t = str(effective_kit.get("category") or "Business")
+                    kws_t = list(effective_kit.get("anchor_keywords") or [])
+                    for f in (dyn_snap.get("fields") or []):
+                        if str(f.get("tag") or "").lower() != "select":
+                            continue
+                        fsel = str(f.get("selector") or "").strip()
+                        if not fsel or fsel in handled_select_selectors or str(f.get("current_value") or "").strip():
+                            continue
+                        opt_val = _match_select_option(f.get("options") or [], cat_t, kws_t)
+                        if opt_val:
+                            try:
+                                _highlight_element(page, fsel)
+                                page.locator(fsel).first.select_option(opt_val, timeout=3000)
+                                handled_select_selectors.add(fsel)
+                                filled_purposes.append("select_field")
+                                newly_selected = True
+                            except Exception:
+                                pass
+                    if not newly_selected:
+                        break
 
             if not filled_purposes:
                 break
@@ -736,11 +1400,39 @@ def _execute_single_task_playwright(
                 log_line=f"Step {step_num} [{auth_screen}]: Filled {', '.join(filled_purposes)}",
             )
 
+            # If this form had an inline CAPTCHA, we filled all inputs FIRST -> now pause for user to solve CAPTCHA before clicking Submit!
+            if defer_inline_captcha_until_filled:
+                captcha_gate_hits += 1
+                if captcha_gate_hits > 2:
+                    msg = f"Form stayed on page after {captcha_gate_hits - 1} CAPTCHA attempts"
+                    _safe_api_update(api, campaign_id, task_id, status="NEEDS_USER_ACTION", submitted_backlink_url=page.url, notes=msg, log_line=msg)
+                    console.print(f"[yellow]⏭ Stopped #{task.get('order_index')} ({msg}) -> next URL[/yellow]")
+                    return _close_extra_tabs(context, page, pre_task_pages)
+                outcome = _wait_or_prompt_on_gate(
+                    page,
+                    {**gate, "reason": f"Form filled! Complete {gate['reason']} in Chrome to auto-submit"},
+                    task_label,
+                    interactive=interactive,
+                    skip_gated=skip_gated,
+                    target_domain=domain_name,
+                    auth_email=auth_email,
+                    imap_password=imap_password,
+                )
+                if outcome == "defer":
+                    console.print(f"[yellow]⏭ Deferred #{task.get('order_index')} ({gate['reason']}) -> advancing to next URL[/yellow]")
+                    return _close_extra_tabs(context, page, pre_task_pages)
+                if outcome == "skip":
+                    _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped at verification gate", log_line="Skipped by user")
+                    return _close_extra_tabs(context, page, pre_task_pages)
+                if outcome == "done":
+                    _safe_api_update(api, campaign_id, task_id, status="SUBMITTED", submitted_backlink_url=page.url, notes="Submitted manually", log_line="Marked submitted by user")
+                    return _close_extra_tabs(context, page, pre_task_pages)
+
             if confirm_before_submit and sys.stdin.isatty():
                 ans = input("Submit pre-filled form? ([Enter]=yes / s=skip): ").strip().lower()
                 if ans in ("s", "skip"):
                     _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped before submit", log_line="Skipped by user")
-                    return _close_extra_tabs(context, page)
+                    return _close_extra_tabs(context, page, pre_task_pages)
 
             url_before = page.url
             sub_sel = plan.get("submit_selector")
@@ -782,7 +1474,7 @@ def _execute_single_task_playwright(
                 switched_auth_count += 1
                 continue
 
-            url_changed = page.url.split("#")[0] != url_before.split("#")[0]
+            url_changed = page.url.split("#google_vignette")[0] != url_before.split("#google_vignette")[0]
             has_success_banner = any(phr in after_vis_low for phr in SUBMISSION_SUCCESS_PHRASES)
             same_form_still_stuck = (not url_changed) and (after_fp == plan.get("form_fingerprint", "")) and not has_success_banner
 
@@ -794,17 +1486,26 @@ def _execute_single_task_playwright(
                         authenticated_ok = True
 
             try:
-                if _verify_live_backlink_in_html(page.content(), project_kit):
+                if _verify_live_backlink_in_html(page.content(), effective_kit):
                     _update_browser_hud(page, task_label, "✓ Live backlink verified!", color="#22c55e")
                     _safe_api_update(
                         api, campaign_id, task_id,
                         status="LIVE_VERIFIED",
                         submitted_backlink_url=page.url,
                         notes=f"Live backlink verified on {page.url}",
-                        log_line=f"Verified live link to {project_kit.get('project_url')} on {page.url}",
+                        log_line=f"Verified live link to {effective_kit.get('project_url')} on {page.url}",
+                    )
+                    record_site_playbook(
+                        domain_name,
+                        platform_family=platform_family,
+                        auth_url=last_auth_url or None,
+                        profile_or_submit_url=last_backlink_url or page.url,
+                        last_status="LIVE_VERIFIED",
+                        succeeded=True,
+                        playbook_path=playbook_path,
                     )
                     console.print(f"[bold green]✓ LIVE VERIFIED:[/bold green] {page.url}")
-                    return _close_extra_tabs(context, page)
+                    return _close_extra_tabs(context, page, pre_task_pages)
             except Exception:
                 pass
 
@@ -817,23 +1518,78 @@ def _execute_single_task_playwright(
                     notes="Form submitted with target website URL (pending moderation or profile review)",
                     log_line=f"Submitted {sub_type} form with target URL at {page.url}",
                 )
+                record_site_playbook(
+                    domain_name,
+                    platform_family=platform_family,
+                    auth_url=last_auth_url or None,
+                    profile_or_submit_url=last_backlink_url or page.url,
+                    verified_email=auth_email if authenticated_ok else None,
+                    verified_password=str(effective_kit.get("signup_password") or "") if authenticated_ok else None,
+                    last_status="SUBMITTED",
+                    succeeded=True,
+                    playbook_path=playbook_path,
+                )
                 console.print(f"[bold green]✓ SUBMITTED WITH URL:[/bold green] {page.url}")
-                return _close_extra_tabs(context, page)
+                return _close_extra_tabs(context, page, pre_task_pages)
 
             continue
 
+        # Phase-2 Post-Auth Navigation: Logged in, but no profile/submit form found yet -> probe dashboard/profile URLs!
+        if mode == "NO_ACTION" and authenticated_ok and not placed_project_url:
+            post_url = _probe_post_auth_dashboard_url(
+                context,
+                page.url,
+                platform_family,
+                tried_post_origins,
+                playbook_profile_url=str(playbook.get("profile_or_submit_url") or ""),
+            )
+            if post_url:
+                console.print(f"  [cyan]↳ Step {step_num}: Phase-2 Dashboard probe ({platform_family}) ->[/cyan] [bold]{post_url}[/bold]")
+                _safe_api_update(api, campaign_id, task_id, status="RUNNING", log_line=f"Probed post-auth dashboard URL: {post_url}")
+                if _navigate_resilient(page, post_url, ""):
+                    continue
+
+        # No CTA or form found on landing page -> probe direct /register, /signup, /login routes before giving up!
+        if mode == "NO_ACTION" and not authenticated_ok:
+            probed_url = _probe_direct_auth_url(context, page, page.url, tried_probe_origins)
+            if probed_url:
+                console.print(f"  [cyan]↳ Step {step_num}: Found direct auth route ->[/cyan] [bold]{probed_url}[/bold]")
+                _safe_api_update(api, campaign_id, task_id, status="RUNNING", log_line=f"Probed direct auth URL: {probed_url}")
+                if _navigate_resilient(page, probed_url, ""):
+                    continue
+
         break
 
-    if authenticated_ok or form_advanced_after_submit:
-        email_used = project_kit.get("contact_email") or "campaign email"
+    if placed_project_url and form_advanced_after_submit:
+        email_used = effective_kit.get("contact_email") or "campaign email"
         _safe_api_update(
             api, campaign_id, task_id,
             status="SUBMITTED",
             submitted_backlink_url=page.url,
-            notes=f"{'Logged in / Signed up' if authenticated_ok else 'Auth form completed'} ({email_used}) — add profile URL if prompted",
-            log_line=f"Completed auth/submission transition to {page.url}",
+            notes=f"Form submitted with backlink URL ({email_used})",
+            log_line=f"Completed submission transition to {page.url}",
         )
-        console.print(f"[green]✓ SUBMITTED ({'Authenticated' if authenticated_ok else 'Auth Completed'}):[/green] {page.url}")
+        console.print(f"[green]✓ SUBMITTED (Submitted URL):[/green] {page.url}")
+    elif authenticated_ok:
+        note_txt = f"Logged in on {domain_name} (saved to playbook), but profile/backlink form not completed at {page.url}"
+        _safe_api_update(
+            api, campaign_id, task_id,
+            status="NEEDS_USER_ACTION",
+            submitted_backlink_url=page.url,
+            notes=note_txt,
+            log_line=note_txt,
+        )
+        console.print(f"[yellow]⏭ Logged In Only #{task.get('order_index')} ({note_txt[:95]}) -> next URL[/yellow]")
+    elif form_advanced_after_submit:
+        note_txt = f"Auth step reached {page.url} (password/OTP/profile placement incomplete — review in Chrome)"
+        _safe_api_update(
+            api, campaign_id, task_id,
+            status="NEEDS_USER_ACTION",
+            submitted_backlink_url=page.url,
+            notes=note_txt,
+            log_line=note_txt,
+        )
+        console.print(f"[yellow]⏭ Incomplete Auth #{task.get('order_index')} ({note_txt[:95]}) -> next URL[/yellow]")
     else:
         note_txt = (
             f"Validation error: {last_validation_err}"
@@ -849,7 +1605,7 @@ def _execute_single_task_playwright(
         )
         console.print(f"[yellow]⏭ Deferred #{task.get('order_index')} ({note_txt[:90]}) -> next URL[/yellow]")
 
-    return _close_extra_tabs(context, page)
+    return _close_extra_tabs(context, page, pre_task_pages)
 
 
 def _apply_credential_overrides(
@@ -862,6 +1618,7 @@ def _apply_credential_overrides(
         updated["contact_email"] = email_override.strip()
     if password_override and password_override.strip():
         updated["signup_password"] = password_override.strip()
+        updated["_explicit_password_override"] = True
     return updated
 
 
@@ -902,6 +1659,8 @@ def run_test_auth_single_url(
     project_url: str = "https://rizeworld.in/",
     brand_name: str = "RizeWorld",
     headless: bool = False,
+    imap_password: str = "",
+    google_oauth: Optional[bool] = None,
     profile_dir: str = "./data/agent_browser_profile",
 ) -> None:
     """Dedicated single-site Login & Signup trainer/verifier (`./dataengine agent test-auth`)."""
@@ -943,6 +1702,9 @@ def run_test_auth_single_url(
         with sync_playwright() as pw:
             context = _launch_chrome_context(pw, profile_dir=profile_dir, headless=headless)
             page = context.pages[0] if context.pages else context.new_page()
+            use_google_oauth = bool(google_oauth) if google_oauth is not None else _has_google_session_cookies(context)
+            if use_google_oauth:
+                console.print("[cyan]↳ Google OAuth mode active (will auto-prefer Continue with Google when available)[/cyan]")
             try:
                 _execute_single_task_playwright(
                     context=context,
@@ -952,7 +1714,10 @@ def run_test_auth_single_url(
                     task=synthetic_task,
                     project_kit=kit,
                     interactive=False,
+                    skip_gated=False,
                     confirm_before_submit=False,
+                    imap_password=imap_password,
+                    prefer_google_oauth=use_google_oauth,
                 )
             finally:
                 try:
@@ -990,10 +1755,13 @@ def run_local_browser_agent(
     email: str = "",
     password: str = "",
     headless: bool = False,
-    skip_gated: bool = True,
+    skip_gated: bool = False,
     interactive: bool = False,
     confirm_before_submit: bool = False,
     reset_unfinished: bool = False,
+    reset_all: bool = False,
+    imap_password: str = "",
+    google_oauth: Optional[bool] = None,
     profile_dir: str = "./data/agent_browser_profile",
 ) -> None:
     """Entry point for `./dataengine agent run`."""
@@ -1026,9 +1794,9 @@ def run_local_browser_agent(
         raise SystemExit(1)
 
     campaign_id = str(camp["campaign_id"])
-    if reset_unfinished:
+    if reset_unfinished or reset_all:
         try:
-            api.reset_unfinished(campaign_id)
+            api.reset_unfinished(campaign_id, include_submitted=bool(reset_all))
             camp = api.get_campaign(campaign_id)
         except Exception:
             pass
@@ -1065,6 +1833,12 @@ def run_local_browser_agent(
                 return
 
             page = context.pages[0] if context.pages else context.new_page()
+            use_google_oauth = bool(google_oauth) if google_oauth is not None else _has_google_session_cookies(context)
+            if use_google_oauth:
+                console.print("[bold cyan]↳ Google Session detected/enabled — agent will prefer 1-click Continue with Google where available![/bold cyan]")
+            else:
+                console.print("[dim]Tip: Sign into Gmail once in this Chrome profile to unlock 1-click Continue with Google (--google-oauth).[/dim]")
+            opened_first_task_tab = False
             try:
                 while True:
                     claim = api.claim_next_task(campaign_id, worker_id=worker_id)
@@ -1082,6 +1856,14 @@ def run_local_browser_agent(
                         )
                         break
 
+                    if opened_first_task_tab:
+                        page = context.new_page()
+                        try:
+                            page.bring_to_front()
+                        except Exception:
+                            pass
+                    opened_first_task_tab = True
+
                     current_task_id = claim["task"]["task_id"]
                     merged_kit = _apply_credential_overrides(
                         claim.get("project_kit") or {},
@@ -1096,14 +1878,17 @@ def run_local_browser_agent(
                         task=claim["task"],
                         project_kit=merged_kit,
                         interactive=interactive and not skip_gated,
+                        skip_gated=bool(skip_gated or headless),
                         confirm_before_submit=confirm_before_submit,
+                        imap_password=imap_password,
+                        prefer_google_oauth=use_google_oauth,
                     )
                     current_task_id = None
                     time.sleep(0.6)
             finally:
                 try:
                     context.close()
-                except Exception:
+                except BaseException:
                     pass
     except KeyboardInterrupt:
         if current_task_id:

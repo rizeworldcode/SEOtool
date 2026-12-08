@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import urlsplit
 
@@ -45,6 +46,15 @@ HUMAN_GATE_TITLE_MARKERS: tuple[tuple[str, str], ...] = (
     ("verify you are human", "Human verification gate active"),
     ("security check", "Website security check requires manual action"),
     ("access denied", "Access denied / firewall page"),
+)
+
+CAPTCHA_TEXT_MARKERS: tuple[str, ...] = (
+    "confirm you are not a robot",
+    "verify you are not a robot",
+    "please verify you are human",
+    "complete the captcha",
+    "solve the captcha",
+    "captcha verification failed",
 )
 
 EXTERNAL_SSO_LOGIN_HOSTS: tuple[str, ...] = (
@@ -129,6 +139,15 @@ FILE_PICKER_TRAP_TOKENS: tuple[str, ...] = (
     "record screen",
 )
 
+GOOGLE_OAUTH_CTAS: tuple[str, ...] = (
+    "continue with google",
+    "sign in with google",
+    "sign up with google",
+    "log in with google",
+    "login with google",
+    "google account",
+)
+
 EMAIL_EXPAND_CTAS: tuple[str, ...] = (
     "sign up with email",
     "continue with email",
@@ -150,16 +169,32 @@ SURVEY_SKIP_CTAS: tuple[str, ...] = (
 )
 
 PROFILE_BIO_NAV_CTAS: tuple[str, ...] = (
+    "account details",
+    "personal details",
     "edit profile",
     "profile settings",
     "account settings",
+    "public profile",
+    "profile information",
     "customize profile",
+    "publish an ad",
+    "post free ad",
+    "post an ad",
+    "post ad",
+    "add listing",
     "add website",
     "add link",
     "new link",
+    "new story",
+    "write a story",
+    "create post",
+    "new post",
+    "submit article",
+    "signature",
     "my profile",
     "view profile",
     "settings",
+    "write",
 )
 
 LOGGED_IN_NAV_MARKERS: tuple[str, ...] = (
@@ -168,10 +203,24 @@ LOGGED_IN_NAV_MARKERS: tuple[str, ...] = (
     "sign out",
     "signout",
     "edit profile",
+    "account details",
     "account settings",
     "profile settings",
     "my dashboard",
+    "my account",
+    "publish an ad",
+    "post free ad",
 )
+
+PLATFORM_POST_AUTH_PATHS: Dict[str, tuple[str, ...]] = {
+    "xenforo": ("/account/account-details", "/account/signature", "/account/"),
+    "phpbb": ("/ucp.php?i=173", "/ucp.php?i=profile"),
+    "wordpress": ("/wp-admin/profile.php", "/profile/", "/my-account/"),
+    "osclass": ("/item/new", "/post-ad", "/user/profile"),
+    "classifieds": ("/post-ad", "/post-free-ad", "/add-listing", "/submit-ad", "/item/new", "/profile"),
+    "web2_blog": ("/new-story", "/publish", "/settings/profile", "/edit-profile", "/dashboard"),
+    "generic": ("/account/account-details", "/settings/profile", "/profile/edit", "/edit-profile", "/profile", "/add-listing", "/post-ad", "/submit"),
+}
 
 SWITCH_TO_LOGIN_CTAS: tuple[str, ...] = (
     "log in",
@@ -190,25 +239,73 @@ SWITCH_TO_SIGNUP_CTAS: tuple[str, ...] = (
 )
 
 NAV_CTA_KEYWORDS_BY_TYPE: Dict[str, tuple[str, ...]] = {
-    "Guest Posting": ("write for us", "guest post", "contribute", "submit article", "become a contributor"),
-    "Article Submission": ("submit article", "publish article", "create account", "sign up", "register"),
-    "Directory Submission": ("submit site", "submit url", "add url", "add site", "suggest site", "submit link", "add listing"),
-    "Business Listing": ("add business", "add listing", "claim listing", "list your business", "free listing", "register", "sign up"),
-    "Classifieds": ("post ad", "post free ad", "place ad", "publish ad", "post classified", "register"),
-    "Forum Participation": ("register", "sign up", "create account", "join"),
-    "Question Answers (Q&A)": ("sign up", "register", "join", "create account"),
-    "Social Bookmarking": ("sign up", "register", "create account", "get started", "submit link", "add bookmark"),
-    "Profile Creation": ("sign up", "register", "create account", "get started", "join", "claim your link", "create your page"),
-    "Web 2.0 Blogs": ("sign up", "register", "create account", "create your blog", "start a blog", "get started"),
-    "Image Submission": ("sign up", "register", "create account", "join"),
-    "Infographic Submission": ("submit infographic", "sign up", "register", "create account"),
-    "PDF / Doc Submission": ("sign up", "register", "create account", "join"),
-    "Video Submission": ("sign up", "register", "create account", "join"),
-    "Digital PR / HARO": ("submit press release", "register", "sign up", "get started"),
-    "Pinterest / Behance": ("sign up", "register", "create account", "join"),
-    "Reddit / Scoop.it": ("sign up", "register", "create account"),
+    "Editorial / Outreach Only": ("create account", "sign up", "register", "sign in", "log in", "login", "post free ad", "post ad", "submit site", "write for us"),
+    "Guest Posting": ("write for us", "guest post", "contribute", "submit article", "become a contributor", "sign up", "register", "log in"),
+    "Article Submission": ("submit article", "publish article", "create account", "sign up", "register", "log in", "sign in"),
+    "Directory Submission": ("submit site", "submit url", "add url", "add site", "suggest site", "submit link", "add listing", "register", "sign up"),
+    "Business Listing": ("add business", "add listing", "claim listing", "list your business", "free listing", "register", "sign up", "log in"),
+    "Classifieds": ("post free ad", "post ad", "place ad", "publish ad", "post classified", "register", "sign up", "log in"),
+    "Forum Participation": ("register", "sign up", "create account", "log in", "sign in"),
+    "Question Answers (Q&A)": ("sign up", "register", "create account", "log in", "sign in"),
+    "Social Bookmarking": ("sign up", "register", "create account", "get started", "submit link", "add bookmark", "log in", "sign in"),
+    "Profile Creation": ("sign up", "register", "create account", "claim your link", "create your page", "get started", "log in", "sign in", "join"),
+    "Web 2.0 Blogs": ("create account", "sign up", "register", "create your blog", "start a blog", "get started", "log in", "sign in"),
+    "Image Submission": ("sign up", "register", "create account", "log in", "sign in"),
+    "Infographic Submission": ("submit infographic", "sign up", "register", "create account", "log in"),
+    "PDF / Doc Submission": ("sign up", "register", "create account", "log in", "sign in"),
+    "Video Submission": ("sign up", "register", "create account", "join", "log in", "sign in"),
+    "Digital PR / HARO": ("submit press release", "register", "sign up", "get started", "log in"),
+    "Pinterest / Behance": ("sign up", "register", "create account", "log in", "sign in"),
+    "Reddit / Scoop.it": ("sign up", "register", "create account", "log in", "sign in"),
     "Blog Commenting": ("leave a comment", "add comment", "write a comment", "post comment", "reply"),
 }
+
+FALLBACK_AUTH_CTAS: tuple[str, ...] = (
+    "create account",
+    "sign up",
+    "register",
+    "post free ad",
+    "post ad",
+    "submit site",
+    "submit url",
+    "add listing",
+    "log in",
+    "sign in",
+    "login",
+    "get started",
+    "join",
+)
+
+CTA_NOISE_PHRASES: tuple[str, ...] = (
+    "our team",
+    "careers",
+    "hiring",
+    "open positions",
+    "job ",
+    "jobs",
+    "document management",
+    "baby ",
+    "made simple",
+    "into your routine",
+    "newsletter",
+    "subscribe to",
+    "pricing",
+    "contact sales",
+    "book a demo",
+    "request a demo",
+)
+
+NEWSLETTER_FORM_TOKENS: tuple[str, ...] = (
+    "newsletter",
+    "subscribe",
+    "mailing list",
+    "weekly digest",
+    "daily digest",
+    "get updates",
+    "email updates",
+    "stay updated",
+    "join our list",
+)
 
 IGNORED_SELECT_TOKENS: tuple[str, ...] = (
     "lang", "language", "locale", "hl", "currency", "sort", "order", "per_page", "filter", "theme", "country_code",
@@ -225,10 +322,29 @@ def detect_human_verification_gate(
     url_low = (page_url or "").lower()
     host_low = (urlsplit(url_low).hostname or "").lower()
     if any(sso in url_low or sso == host_low for sso in EXTERNAL_SSO_LOGIN_HOSTS):
+        # If Chrome already has a Google account chooser / OAuth consent button ready (no password input),
+        # let plan_form_actions auto-click it instead of blocking on SSO wall!
+        if "accounts.google.com" in host_low and dom_snapshot is not None:
+            snap_fields = dom_snapshot.get("fields") or []
+            snap_btns = (dom_snapshot.get("buttons") or []) + (dom_snapshot.get("links") or [])
+            has_pwd_input = any(str(f.get("type") or "").lower() == "password" for f in snap_fields)
+            has_account_or_consent = any(
+                "@" in str(b.get("text") or "")
+                or str(b.get("text") or "").strip().lower() in ("continue", "allow", "confirm")
+                for b in snap_btns
+            )
+            if has_account_or_consent and not has_pwd_input:
+                return {"gated": False, "gate_type": None, "reason": ""}
         return {
             "gated": True,
             "gate_type": "SSO_LOGIN_WALL",
             "reason": f"External SSO login required ({host_low or url_low[:40]})",
+        }
+    if any(ch in url_low for ch in ("/.stile/challenge", "/challenge/verify", "cf-chl-bypass", "/cdn-cgi/challenge")):
+        return {
+            "gated": True,
+            "gate_type": "ANTI_BOT",
+            "reason": "Anti-bot verification challenge active",
         }
 
     title_low = (page_title or "").lower()
@@ -238,15 +354,31 @@ def detect_human_verification_gate(
 
     if dom_snapshot is not None:
         vis_cap = dom_snapshot.get("visible_captcha_reason")
-        if vis_cap:
+        captcha_solved = bool(dom_snapshot.get("captcha_solved"))
+        if vis_cap and not (captcha_solved and "image challenge" not in str(vis_cap).lower()):
             return {"gated": True, "gate_type": "CAPTCHA", "reason": str(vis_cap)}
         vis_text = str(dom_snapshot.get("visible_text_sample") or "").lower()
+        has_otp_inputs = bool(dom_snapshot.get("has_otp_inputs"))
+        if has_otp_inputs:
+            return {
+                "gated": True,
+                "gate_type": "OTP_OR_EMAIL_VERIFY",
+                "reason": "OTP / Verification code input active — enter code in Chrome",
+            }
         for otp_tok in OTP_TEXT_MARKERS:
             if otp_tok in vis_text:
                 return {
                     "gated": True,
                     "gate_type": "OTP_OR_EMAIL_VERIFY",
                     "reason": f"Verification code / email confirmation required ('{otp_tok}')",
+                }
+        err_joined = " ".join(str(e).lower() for e in (dom_snapshot.get("validation_errors") or []))
+        for cap_tok in CAPTCHA_TEXT_MARKERS:
+            if (cap_tok in vis_text or cap_tok in err_joined) and not captcha_solved:
+                return {
+                    "gated": True,
+                    "gate_type": "CAPTCHA",
+                    "reason": f"Manual robot verification required ('{cap_tok}')",
                 }
         return {"gated": False, "gate_type": None, "reason": ""}
 
@@ -325,37 +457,102 @@ def classify_auth_screen(dom_snapshot: Dict[str, Any], page_url: str = "") -> st
         return "SUBMISSION_FORM"
 
     head_blob = f"{url_low} {title_low} {h1_low}"
+    is_explicit_login_url = any(k in url_low for k in ("/login", "/signin", "/sign-in", "login.php", "signin.php"))
+    is_explicit_signup_url = any(k in url_low for k in ("/register", "/signup", "/sign-up", "create-account", "registration", "register.php"))
+
+    # Scope submit-button signup/login inspection to the active <form> containing pwd_fields[0]
+    # so navbar "Register" / "Sign up" buttons don't hijack dedicated `/login` forms.
+    pwd_form_idx = pwd_fields[0].get("form_idx") if pwd_fields else None
+    scoped_btns = [b for b in buttons if pwd_form_idx is not None and b.get("form_idx") == pwd_form_idx] or buttons
+
     has_signup_cues = (
         len(pwd_fields) >= 2
         or any(f for f in fields if "new-password" in str(f.get("autocomplete") or "").lower())
-        or any(k in head_blob for k in ("sign up", "signup", "register", "create account", "create your account", "join "))
-        or any("create" in str(b.get("text") or "").lower() or "sign up" in str(b.get("text") or "").lower() or "register" in str(b.get("text") or "").lower() for b in buttons)
+        or is_explicit_signup_url
+        or any(k in f"{title_low} {h1_low}" for k in ("sign up", "signup", "register", "create account", "create your account"))
+        or any(
+            k in str(b.get("text") or "").lower()
+            for b in scoped_btns
+            for k in ("create account", "sign up", "signup", "register")
+        )
     )
     has_login_cues = (
         len(pwd_fields) == 1
         and (
             any(f for f in fields if "current-password" in str(f.get("autocomplete") or "").lower())
+            or is_explicit_login_url
             or any(k in head_blob for k in ("login", "log-in", "log in", "signin", "sign-in", "sign in"))
             or any("forgot" in str(l.get("text") or "").lower() for l in links)
-            or any(str(b.get("text") or "").lower().strip() in ("log in", "login", "sign in", "signin") for b in buttons)
+            or any(str(b.get("text") or "").lower().strip() in ("log in", "login", "sign in", "signin") for b in scoped_btns)
         )
     )
 
+    if len(pwd_fields) == 1 and is_explicit_login_url and not is_explicit_signup_url and not any(
+        f for f in fields if "new-password" in str(f.get("autocomplete") or "").lower()
+    ):
+        return "LOGIN"
     if has_login_cues and not has_signup_cues:
         return "LOGIN"
     if pwd_fields and has_signup_cues:
         return "SIGNUP"
     if len(pwd_fields) == 1:
         return "LOGIN" if "forgot" in vis_low or "log in" in vis_low else "SIGNUP"
+    # Ignore newsletter/mailing-list footer email boxes unless URL is an explicit auth route
+    is_auth_route = any(k in url_low for k in ("login", "signin", "sign-in", "signup", "sign-up", "register", "auth"))
+    non_search_fields = [
+        f for f in fields
+        if str(f.get("type") or "").lower() not in ("hidden", "submit", "button", "search")
+    ]
     if email_fields and not url_fields:
+        if len(non_search_fields) == 1 and not is_auth_route:
+            em_desc = _field_descriptor(email_fields[0])
+            em_fi = email_fields[0].get("form_idx")
+            form_btn_blob = " ".join(
+                str(b.get("text") or "").lower()
+                for b in buttons
+                if em_fi is None or b.get("form_idx") == em_fi
+            )
+            if (
+                any(nt in em_desc for nt in NEWSLETTER_FORM_TOKENS)
+                or any(nt in form_btn_blob for nt in NEWSLETTER_FORM_TOKENS)
+            ):
+                return "LANDING"
         return "AUTH_EMAIL_STEP"
     if fields:
-        return "SUBMISSION_FORM"
+        # Ignore standalone search/keyword filter bars on landing pages
+        meaningful_non_search = [
+            f for f in non_search_fields
+            if not re.search(r"\b(?:search|query|keyword|keywords|filter|site-search|lookup)\b", _field_descriptor(f))
+        ]
+        if meaningful_non_search:
+            return "SUBMISSION_FORM"
     return "LANDING"
 
 
 def is_logged_in_screen(dom_snapshot: Dict[str, Any], page_url: str = "") -> bool:
     return classify_auth_screen(dom_snapshot, page_url=page_url) == "LOGGED_IN"
+
+
+def detect_platform_family(dom_snapshot: Dict[str, Any], page_url: str = "") -> str:
+    """Identify common forum / classifieds / CMS / Web 2.0 platform families for Phase-2 navigation."""
+    url_low = (page_url or "").lower()
+    vis_low = str(dom_snapshot.get("visible_text_sample") or "").lower()
+    links_blob = " ".join(str(l.get("href") or "").lower() for l in (dom_snapshot.get("links") or []))
+    combo = f"{url_low} {vis_low[:1500]} {links_blob}"
+
+    if "/account/account-details" in combo or "xenforo" in combo or "threads/" in combo:
+        return "xenforo"
+    if "ucp.php" in combo or "phpbb" in combo:
+        return "phpbb"
+    if "wp-login" in combo or "wp-admin" in combo or "wp-content" in combo:
+        return "wordpress"
+    if "item/new" in combo or "osclass" in combo or "oc-content" in combo:
+        return "osclass"
+    if any(k in combo for k in ("post free ad", "publish an ad", "classified", "/post-ad", "freeads")):
+        return "classifieds"
+    if any(k in url_low for k in ("medium.com", "substack.com", "wikidot.com", "livejournal.com", "mn.co", "writeupcafe.com")):
+        return "web2_blog"
+    return "generic"
 
 
 def generate_contextual_response(
@@ -439,7 +636,7 @@ def _resolve_dob_or_age_field(field: Dict[str, Any], desc: str, dob_group_seq: i
             return {"action": "fill", "value": val, "purpose": f"dob_part_{dob_group_seq + 1}"}
         return {"action": "fill", "value": "05/15/1995", "purpose": "birth_date"}
 
-    if any(k in name_id or k in desc.split() for k in ("age", "your_age", "user_age")):
+    if re.search(r"\b(?:age|your_age|user_age)\b", name_id) or any(tok in desc.split() for tok in ("age", "your_age", "user_age")):
         return {"action": "fill", "value": "29", "purpose": "age"}
 
     return None
@@ -479,6 +676,14 @@ def _match_select_option(options: List[Dict[str, str]], target_text: str, keywor
     return None
 
 
+def _cta_matches_keyword(text_low: str, kw: str) -> bool:
+    """Match CTA keyword on word boundaries so 'join' never matches 'Join our team' or unrelated substrings."""
+    if not text_low or not kw:
+        return False
+    pattern = rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])"
+    return bool(re.search(pattern, text_low))
+
+
 def _pick_cta_element(
     buttons: List[Dict[str, Any]],
     links: List[Dict[str, Any]],
@@ -486,6 +691,7 @@ def _pick_cta_element(
     clicked_sigs: Set[str],
 ) -> Optional[Dict[str, str]]:
     for kw in keywords:
+        is_generic_kw = kw in ("join", "get started", "register", "continue")
         for b in buttons:
             txt = str(b.get("text") or "").strip()
             low = txt.lower()
@@ -493,31 +699,81 @@ def _pick_cta_element(
             sig = f"btn:{low[:40]}"
             if not sel or not low or sig in clicked_sigs:
                 continue
+            if len(txt.split()) > (5 if is_generic_kw else 8):
+                continue
             if any(oa in low for oa in OAUTH_SKIP_TOKENS):
                 continue
             if any(fp in low for fp in FILE_PICKER_TRAP_TOKENS):
                 continue
             if any(bad in low for bad in ("cancel", "close", "cookie", "reject", "log out", "logout", "delete")):
                 continue
-            if kw in low:
+            if any(np in low for np in CTA_NOISE_PHRASES):
+                continue
+            if _cta_matches_keyword(low, kw):
                 return {"kind": "button", "selector": sel, "sig": sig, "label": txt, "href": ""}
 
         for lnk in links:
             txt = str(lnk.get("text") or "").strip()
             href = str(lnk.get("href") or "").strip()
-            combo = f"{txt} {href}".lower()
+            txt_low = txt.lower()
+            href_low = href.lower()
+            combo = f"{txt_low} {href_low}"
             sel = str(lnk.get("selector") or "").strip()
             sig = f"lnk:{href[:80]}"
             if not (sel or href) or sig in clicked_sigs:
+                continue
+            if len(txt.split()) > (5 if is_generic_kw else 8):
                 continue
             if any(oa in combo for oa in OAUTH_SKIP_TOKENS):
                 continue
             if any(fp in combo for fp in FILE_PICKER_TRAP_TOKENS):
                 continue
-            if any(bad in combo for bad in ("logout", "log-out", "privacy", "terms", "cookie", "javascript:")):
+            if any(
+                bad in combo
+                for bad in (
+                    "logout", "log-out", "privacy", "terms", "cookie", "javascript:", "career", "/jobs",
+                    "support.", "help.", "/hc/", "terms-of-use", "/premium", "/pricing", "/checkout",
+                    "/upgrade", "free trial", "#google_vignette", "vignette",
+                )
+            ):
                 continue
-            if kw in combo:
+            if any(np in combo for np in CTA_NOISE_PHRASES):
+                continue
+            if _cta_matches_keyword(txt_low, kw) or (len(kw) >= 5 and kw.replace(" ", "") in href_low.replace("-", "").replace("_", "")):
                 return {"kind": "link", "selector": sel, "sig": sig, "label": txt or href, "href": href}
+    return None
+
+
+def _pick_city_or_region_link(
+    links: List[Dict[str, Any]],
+    project_kit: Dict[str, Any],
+    clicked_sigs: Set[str],
+) -> Optional[Dict[str, str]]:
+    """Pick a city/location link when classifieds sites open `?view=selectcity` step before posting an ad."""
+    city_pref = str(project_kit.get("city") or "").strip().lower()
+    fallback_cities = ("delhi", "mumbai", "bangalore", "jaipur", "alwar", "new york", "london", "all")
+    probes = ([city_pref] if city_pref else []) + list(fallback_cities)
+    for pref in probes:
+        for lnk in links:
+            txt = str(lnk.get("text") or "").strip()
+            href = str(lnk.get("href") or "").strip()
+            sel = str(lnk.get("selector") or "").strip()
+            sig = f"lnk:{href[:80]}"
+            low = f"{txt} {href}".lower()
+            if not (sel or href) or sig in clicked_sigs:
+                continue
+            if any(k in href.lower() for k in ("cityid=", "city=", "targetview=post", "selectcity")) and pref in low:
+                return {"kind": "link", "selector": sel, "sig": sig, "label": txt or pref, "href": href}
+    # Second pass: any cityid= link that isn't cityid=0 / reset
+    for lnk in links:
+        txt = str(lnk.get("text") or "").strip()
+        href = str(lnk.get("href") or "").strip()
+        sel = str(lnk.get("selector") or "").strip()
+        sig = f"lnk:{href[:80]}"
+        if not (sel or href) or sig in clicked_sigs or not txt:
+            continue
+        if ("cityid=" in href.lower() and "cityid=0" not in href.lower()) or "/post" in href.lower():
+            return {"kind": "link", "selector": sel, "sig": sig, "label": txt, "href": href}
     return None
 
 
@@ -563,6 +819,34 @@ def _pick_form_submit_button(
     return None
 
 
+def _pick_google_oauth_cta(
+    buttons: List[Dict[str, Any]],
+    links: List[Dict[str, Any]],
+    clicked_sigs: Set[str],
+    allow_oauth: bool = True,
+) -> Optional[Dict[str, str]]:
+    """Find 'Continue with Google' / 'Sign in with Google' button or link when Google OAuth mode is active."""
+    if not allow_oauth:
+        return None
+    for kw in GOOGLE_OAUTH_CTAS:
+        for b in buttons:
+            txt = str(b.get("text") or "").strip()
+            low = txt.lower()
+            sel = str(b.get("selector") or "").strip()
+            sig = f"btn:{low[:40]}"
+            if sel and low and sig not in clicked_sigs and kw in low:
+                return {"kind": "button", "selector": sel, "sig": sig, "label": txt, "href": ""}
+        for lnk in links:
+            txt = str(lnk.get("text") or "").strip()
+            href = str(lnk.get("href") or "").strip()
+            combo = f"{txt} {href}".lower()
+            sel = str(lnk.get("selector") or "").strip()
+            sig = f"lnk:{href[:80]}"
+            if (sel or href) and sig not in clicked_sigs and (kw in txt.lower() or "accounts.google.com/o/oauth" in combo or "/auth/google" in combo):
+                return {"kind": "link", "selector": sel, "sig": sig, "label": txt or "Continue with Google", "href": href}
+    return None
+
+
 def plan_form_actions(
     dom_snapshot: Dict[str, Any],
     project_kit: Dict[str, Any],
@@ -572,10 +856,11 @@ def plan_form_actions(
     username_attempt: int = 0,
     page_url: str = "",
     force_auth_switch: str = "",
+    prefer_google_oauth: bool = False,
 ) -> Dict[str, Any]:
     """
     Form-scoped planner prioritizing accurate Login & Signup using user's provided
-    Email & Password, then profile/bio/backlink submission once authenticated.
+    Email & Password (or Google OAuth when enabled), then profile/bio/backlink submission.
     """
     clicked_sigs = clicked_signatures or set()
     fields: List[Dict[str, Any]] = dom_snapshot.get("fields") or []
@@ -583,6 +868,55 @@ def plan_form_actions(
     links: List[Dict[str, Any]] = dom_snapshot.get("links") or []
     page_title = str(dom_snapshot.get("page_title") or "")
     page_h1 = str(dom_snapshot.get("h1") or "")
+    url_low = (page_url or "").lower()
+    email = str(project_kit.get("contact_email") or "").strip()
+
+    # Auto-handle Google OAuth Account Chooser & Consent screens on accounts.google.com
+    if "accounts.google.com" in url_low and not any(str(f.get("type") or "").lower() == "password" for f in fields):
+        em_low = email.lower()
+        for el_kind, elems in (("button", buttons), ("link", links)):
+            for el in elems:
+                txt = str(el.get("text") or "").strip()
+                href = str(el.get("href") or "").strip()
+                sel = str(el.get("selector") or "").strip()
+                sig = f"{el_kind[:3]}:{(href or txt)[:60].lower()}"
+                if not (sel or href) or sig in clicked_sigs:
+                    continue
+                if em_low and em_low in txt.lower():
+                    return {
+                        "mode": "CLICK_ELEMENT",
+                        "auth_screen": "GOOGLE_OAUTH_CHOOSER",
+                        "fills": [],
+                        "target": {"kind": el_kind, "selector": sel, "sig": sig, "label": txt, "href": href},
+                        "nav_selector": sel,
+                        "nav_href": href,
+                    }
+        for b in buttons:
+            btxt = str(b.get("text") or "").strip()
+            bsel = str(b.get("selector") or "").strip()
+            sig = f"btn:{btxt.lower()[:40]}"
+            if bsel and btxt.lower() in ("continue", "allow", "confirm") and sig not in clicked_sigs:
+                return {
+                    "mode": "CLICK_ELEMENT",
+                    "auth_screen": "GOOGLE_OAUTH_CONSENT",
+                    "fills": [],
+                    "target": {"kind": "button", "selector": bsel, "sig": sig, "label": btxt, "href": ""},
+                    "nav_selector": bsel,
+                    "nav_href": "",
+                }
+
+    # If user is logged into Google in Chrome & site offers "Continue with Google", prefer it for fast verified auth!
+    if prefer_google_oauth and not already_registered and not any("google" in s.lower() for s in clicked_sigs):
+        g_cta = _pick_google_oauth_cta(buttons, links, clicked_sigs, allow_oauth=True)
+        if g_cta:
+            return {
+                "mode": "CLICK_ELEMENT" if g_cta["kind"] == "button" else "CLICK_LINK",
+                "auth_screen": "GOOGLE_OAUTH",
+                "fills": [],
+                "target": g_cta,
+                "nav_selector": g_cta["selector"],
+                "nav_href": g_cta["href"],
+            }
 
     # If runner requested explicit Signup <-> Login switch after server feedback:
     if force_auth_switch == "TO_LOGIN":
@@ -644,8 +978,7 @@ def plan_form_actions(
     has_primary_text_input = any(
         (str(f.get("tag") or "").lower() in ("input", "textarea", "contenteditable"))
         and str(f.get("type") or "").lower() not in ("search", "hidden", "submit", "button", "checkbox", "radio", "file")
-        and "search" not in _field_descriptor(f)
-        and "query" not in _field_descriptor(f)
+        and not re.search(r"\b(?:search|query|keyword|keywords|filter|site-search|lookup|newsletter)\b", _field_descriptor(f))
         for f in fields
     )
 
@@ -684,7 +1017,16 @@ def plan_form_actions(
             continue
         if ftype in ("hidden", "submit", "button", "reset", "image", "search"):
             continue
-        if any(srch in desc for srch in ("search", "site-search", "filter_query", "coupon", "promo", "newsletter")):
+        # Never fill search/keyword search bars or newsletter subscription fields as auth/submission inputs
+        if auth_screen == "LANDING" and any(nt in desc for nt in NEWSLETTER_FORM_TOKENS):
+            continue
+        if re.search(r"\b(?:search|site-search|filter_query|query|lookup|coupon|promo|newsletter)\b", desc):
+            continue
+        if re.search(r"\b(?:keyword|keywords)\b", desc) and auth_screen in ("LANDING", "SUBMISSION_FORM") and not any(
+            str(of.get("type") or "").lower() in ("url", "email", "password") or str(of.get("tag") or "").lower() == "textarea"
+            for of in fields
+            if of.get("form_idx") == f.get("form_idx")
+        ):
             continue
 
         if ftype == "file":
@@ -795,13 +1137,14 @@ def plan_form_actions(
                 fills.append({"selector": selector, "action": "fill", "value": ", ".join(keywords[:5]), "purpose": "keywords"})
             continue
 
-        if tag in ("textarea", "contenteditable") or any(k in desc for k in ("comment", "reply", "answer", "bio", "about", "description", "summary", "message", "body", "content", "pitch")):
+        if tag in ("textarea", "contenteditable") or any(k in desc for k in ("comment", "reply", "answer", "bio", "about", "description", "summary", "message", "body", "content", "pitch", "signature")):
             act_kind = "fill_rich" if tag == "contenteditable" else "fill"
-            if any(k in desc for k in ("comment", "reply", "answer")) or submission_type in ("Blog Commenting", "Forum Participation", "Question Answers (Q&A)"):
+            is_profile_or_bio = any(k in desc for k in ("bio", "about", "signature", "short", "tagline", "summary", "excerpt", "website"))
+            if not is_profile_or_bio and (any(k in desc for k in ("comment", "reply", "answer")) or submission_type in ("Blog Commenting", "Question Answers (Q&A)")):
                 val = generate_contextual_response(project_kit, page_title, page_h1, submission_type)
                 fills.append({"selector": selector, "action": act_kind, "value": val, "purpose": "contextual_reply"})
-            elif any(k in desc for k in ("short", "bio", "tagline", "summary", "excerpt")):
-                fills.append({"selector": selector, "action": act_kind, "value": f"{short_bio} {proj_url}".strip()[:160], "purpose": "short_bio"})
+            elif any(k in desc for k in ("short", "bio", "tagline", "summary", "excerpt", "signature")):
+                fills.append({"selector": selector, "action": act_kind, "value": f"{short_bio} {proj_url}".strip()[:180], "purpose": "short_bio"})
             else:
                 fills.append({"selector": selector, "action": act_kind, "value": f"{long_desc}\nWebsite: {proj_url}".strip()[:580], "purpose": "description"})
             continue
@@ -841,8 +1184,19 @@ def plan_form_actions(
             "requires_manual_file": requires_manual_file,
         }
 
-    # Post-auth navigation: look for Edit Profile / Add Website / Skip onboarding
+    # Post-auth navigation: look for Edit Profile / Add Website / City selector / Skip onboarding
     if already_registered or auth_screen == "LOGGED_IN":
+        if any(tok in (page_url or "").lower() for tok in ("selectcity", "choose-city", "select-location", "choose_city")):
+            city_cta = _pick_city_or_region_link(links, project_kit, clicked_sigs)
+            if city_cta:
+                return {
+                    "mode": "CLICK_LINK",
+                    "auth_screen": auth_screen,
+                    "fills": [],
+                    "target": city_cta,
+                    "nav_selector": city_cta["selector"],
+                    "nav_href": city_cta["href"],
+                }
         prof_cta = _pick_cta_element(buttons, links, PROFILE_BIO_NAV_CTAS, clicked_sigs)
         if prof_cta:
             return {
@@ -864,10 +1218,10 @@ def plan_form_actions(
                 "nav_href": skip_cta["href"],
             }
 
-    target_keywords = NAV_CTA_KEYWORDS_BY_TYPE.get(submission_type) or (
-        "submit site", "submit url", "add listing", "write for us", "sign up", "register", "create account", "get started", "join",
-    )
+    target_keywords = NAV_CTA_KEYWORDS_BY_TYPE.get(submission_type) or FALLBACK_AUTH_CTAS
     cta = _pick_cta_element(buttons, links, target_keywords, clicked_sigs)
+    if not cta and target_keywords is not FALLBACK_AUTH_CTAS:
+        cta = _pick_cta_element(buttons, links, FALLBACK_AUTH_CTAS, clicked_sigs)
     if cta:
         return {
             "mode": "CLICK_LINK" if cta["kind"] == "link" else "CLICK_ELEMENT",

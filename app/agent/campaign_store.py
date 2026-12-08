@@ -375,8 +375,8 @@ def update_agent_task(
     return updated_task
 
 
-def reset_unfinished_agent_tasks(campaign_id: str) -> int:
-    """Reset RUNNING, FAILED, and NEEDS_USER_ACTION tasks back to PENDING for re-execution."""
+def reset_unfinished_agent_tasks(campaign_id: str, include_submitted: bool = False) -> int:
+    """Reset unfinished (or all non-LIVE_VERIFIED if `include_submitted=True`) tasks back to PENDING."""
     if campaign_id.lower() == "latest":
         resolved = _resolve_latest_campaign_id()
         if not resolved:
@@ -385,11 +385,16 @@ def reset_unfinished_agent_tasks(campaign_id: str) -> int:
     _load_campaign_from_mongo_if_needed(campaign_id)
     now_iso = _utc_now()
     reset_count = 0
+    target_statuses = (
+        ("RUNNING", "FAILED", "NEEDS_USER_ACTION", "SUBMITTED", "SKIPPED")
+        if include_submitted
+        else ("RUNNING", "FAILED", "NEEDS_USER_ACTION")
+    )
 
     with _STORE_LOCK:
         tasks = _RAM_TASKS.get(campaign_id) or []
         for t in tasks:
-            if t.get("status") in ("RUNNING", "FAILED", "NEEDS_USER_ACTION"):
+            if t.get("status") in target_statuses:
                 t["status"] = "PENDING"
                 t["updated_at"] = now_iso
                 reset_count += 1
@@ -398,7 +403,7 @@ def reset_unfinished_agent_tasks(campaign_id: str) -> int:
     if db is not None:
         try:
             res = db["agent_tasks"].update_many(
-                {"campaign_id": campaign_id, "status": {"$in": ["RUNNING", "FAILED", "NEEDS_USER_ACTION"]}},
+                {"campaign_id": campaign_id, "status": {"$in": list(target_statuses)}},
                 {"$set": {"status": "PENDING", "updated_at": now_iso}},
             )
             reset_count = max(reset_count, int(res.modified_count))

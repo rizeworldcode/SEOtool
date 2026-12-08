@@ -944,9 +944,12 @@ def agent_run(
     password: str = typer.Option("", "--password", "-p", help="Override Password for all Login & Signup forms"),
     headless: bool = typer.Option(False, "--headless", help="Run Chromium in headless mode (default opens visible Chrome)"),
     interactive: bool = typer.Option(False, "--interactive", help="Wait for terminal Enter on CAPTCHA/OTP gates (default is fully autonomous non-blocking queue)"),
-    skip_gated: bool = typer.Option(True, "--skip-gated/--wait-gated", help="Auto-advance past CAPTCHA/OTP gated sites after 12s window"),
+    skip_gated: bool = typer.Option(False, "--skip-gated/--wait-gated", help="Auto-resume after manual CAPTCHA/OTP completion in Chrome (default: wait-gated; pass --skip-gated to skip after 12s)"),
     reset_unfinished: bool = typer.Option(False, "--reset-unfinished", help="Re-queue FAILED and NEEDS_USER_ACTION tasks back to PENDING before starting"),
+    reset_all: bool = typer.Option(False, "--reset-all", help="Re-queue all non-LIVE_VERIFIED tasks (including previously SUBMITTED/SKIPPED) back to PENDING"),
     confirm_before_submit: bool = typer.Option(False, "--confirm-before-submit", help="Pause for user confirmation before clicking final Submit"),
+    imap_password: str = typer.Option("", "--imap-password", help="Optional Gmail/IMAP App Password for auto-reading OTPs & activation links (or set LP_IMAP_PASSWORD)"),
+    google_oauth: Optional[bool] = typer.Option(None, "--google-oauth/--no-google-oauth", help="Prefer 1-click Continue with Google when logged into Gmail in Chrome (default: auto-detect)"),
 ):
     """
     Launch the Fully Automated Visible-Chrome Agent to execute queued backlink submissions end-to-end.
@@ -961,7 +964,10 @@ def agent_run(
         skip_gated=skip_gated,
         interactive=interactive,
         reset_unfinished=reset_unfinished,
+        reset_all=reset_all,
         confirm_before_submit=confirm_before_submit,
+        imap_password=imap_password,
+        google_oauth=google_oauth,
     )
 
 
@@ -973,6 +979,8 @@ def agent_test_auth(
     project_url: str = typer.Option("https://rizeworld.in/", "--project-url", help="Project website URL"),
     brand: str = typer.Option("RizeWorld", "--brand", help="Brand name"),
     headless: bool = typer.Option(False, "--headless", help="Run headless instead of visible Chrome"),
+    imap_password: str = typer.Option("", "--imap-password", help="Optional Gmail/IMAP App Password for automatic OTP / activation links"),
+    google_oauth: Optional[bool] = typer.Option(None, "--google-oauth/--no-google-oauth", help="Prefer 1-click Continue with Google when available"),
 ):
     """
     Test & run the Login / Signup automation directly on any single URL in visible Chrome.
@@ -985,7 +993,31 @@ def agent_test_auth(
         project_url=project_url,
         brand_name=brand,
         headless=headless,
+        imap_password=imap_password,
+        google_oauth=google_oauth,
     )
+
+
+@agent_app.command("save-cred")
+def agent_save_cred(
+    domain: str = typer.Option(..., "--domain", "-d", help="Website domain (e.g. writeupcafe.com)"),
+    email: str = typer.Option(..., "--email", "-e", help="Account email for this domain"),
+    password: str = typer.Option(..., "--password", "-p", help="Verified working password for this domain"),
+    auth_url: str = typer.Option("", "--auth-url", help="Optional exact login/signup URL"),
+    profile_url: str = typer.Option("", "--profile-url", help="Optional exact profile/backlink settings URL"),
+):
+    """
+    Save verified per-site credentials & routes to the local Agent Playbook Vault.
+    """
+    from app.agent.site_playbooks import record_site_playbook
+    entry = record_site_playbook(
+        domain,
+        auth_url=auth_url or None,
+        profile_or_submit_url=profile_url or None,
+        verified_email=email,
+        verified_password=password,
+    )
+    console.print(f"[green]✓ Saved playbook credentials for {entry.get('domain')} ({email})[/green]")
 
 
 @agent_app.command("status")

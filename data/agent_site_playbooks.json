@@ -1,0 +1,29 @@
+{
+  "freead1.net": {
+    "credentials": {
+      "rizemetricstool@gmail.com": "UgJN4ALy4Yz2!9"
+    },
+    "domain": "freead1.net",
+    "platform_family": "classifieds",
+    "success_count": 0,
+    "updated_at": "2026-12-07T10:24:42.788572+00:00"
+  },
+  "freeclassifiedssites.com": {
+    "credentials": {
+      "rizemetricstool@gmail.com": "UgJN4ALy4Yz2!9"
+    },
+    "domain": "freeclassifiedssites.com",
+    "platform_family": "classifieds",
+    "success_count": 0,
+    "updated_at": "2026-12-07T09:40:11.182563+00:00"
+  },
+  "globaladstorm.com": {
+    "credentials": {
+      "rizemetricstool@gmail.com": "UgJN4ALy4Yz2!9"
+    },
+    "domain": "globaladstorm.com",
+    "platform_family": "classifieds",
+    "success_count": 0,
+    "updated_at": "2026-12-07T09:40:33.559439+00:00"
+  }
+}
