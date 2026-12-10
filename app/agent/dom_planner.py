@@ -380,6 +380,7 @@ def detect_human_verification_gate(
     page_title: str = "",
     dom_snapshot: Optional[Dict[str, Any]] = None,
     allow_oauth_consent: bool = False,
+    expected_email: str = "",
 ) -> Dict[str, Any]:
     """Detect active CAPTCHAs, Cloudflare interstitials, external SSO walls, passkeys, and OTP prompts."""
     url_low = (page_url or "").lower()
@@ -401,13 +402,22 @@ def detect_human_verification_gate(
             snap_fields = dom_snapshot.get("fields") or []
             snap_btns = (dom_snapshot.get("buttons") or []) + (dom_snapshot.get("links") or [])
             has_pwd_input = any(str(f.get("type") or "").lower() == "password" for f in snap_fields)
-            has_account_or_consent = any(
-                "@" in str(b.get("text") or "")
-                or str(b.get("text") or "").strip().lower() in ("continue", "allow", "confirm", "next")
-                for b in snap_btns
-            )
-            if has_account_or_consent and not has_pwd_input:
-                return {"gated": False, "gate_type": None, "reason": ""}
+            em_low = str(expected_email or "").strip().lower()
+            email_choices = [b for b in snap_btns if "@" in str(b.get("text") or "")]
+            if email_choices:
+                if em_low:
+                    matched_email = any(em_low in str(b.get("text") or "").lower() for b in email_choices)
+                    if matched_email and not has_pwd_input:
+                        return {"gated": False, "gate_type": None, "reason": ""}
+                elif not has_pwd_input:
+                    return {"gated": False, "gate_type": None, "reason": ""}
+            else:
+                has_consent = any(
+                    str(b.get("text") or "").strip().lower() in ("continue", "allow", "confirm", "next")
+                    for b in snap_btns
+                )
+                if has_consent and not has_pwd_input:
+                    return {"gated": False, "gate_type": None, "reason": ""}
         return {
             "gated": True,
             "gate_type": "SSO_LOGIN_WALL",

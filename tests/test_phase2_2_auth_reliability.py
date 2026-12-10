@@ -426,3 +426,97 @@ def test_error_action_analyzer_live_link_precision_and_google_fallback():
     p_g = plan_form_actions(google_only_dom, {**BASE_KIT, "permit_google_oauth": True}, "Profile Creation", page_url="https://site.test/login", prefer_google_oauth=True)
     assert p_g["mode"] == "CLICK_ELEMENT" and p_g["auth_screen"] == "GOOGLE_OAUTH"
 
+
+def test_google_oauth_project_email_isolation_and_chooser_guard(monkeypatch):
+    import os
+    from app.agent import runner
+
+    base_dir = "/tmp/lp_test_profiles/agent_browser_profile"
+    p_a = runner._profile_dir_for_email(base_dir, "ProjectA@gmail.com")
+    p_b = runner._profile_dir_for_email(base_dir, "projectb@gmail.com")
+    p_a_same = runner._profile_dir_for_email(base_dir, "  projecta@gmail.com ")
+    assert p_a != p_b
+    assert p_a == p_a_same
+    assert os.path.basename(p_a).startswith("acct_")
+    assert "agent_browser_profiles" in p_a
+    assert runner._profile_dir_for_email(base_dir, "") == base_dir
+
+    # Chooser guard: must pause (SSO_LOGIN_WALL) if only an unrelated Google account is shown
+    chooser_dom_wrong = {
+        "fields": [],
+        "buttons": [{"selector": "#acct1", "type": "button", "text": "other.user@gmail.com"}],
+        "links": [],
+    }
+    g_wrong = detect_human_verification_gate(
+        "",
+        "https://accounts.google.com/o/oauth2/v2/auth",
+        "Sign in - Google Accounts",
+        dom_snapshot=chooser_dom_wrong,
+        allow_oauth_consent=True,
+        expected_email="rwonlineclasses@gmail.com",
+    )
+    assert g_wrong["gated"] is True and g_wrong["gate_type"] == "SSO_LOGIN_WALL"
+
+    # Chooser guard: allows proceeding when expected project email is present
+    chooser_dom_match = {
+        "fields": [],
+        "buttons": [
+            {"selector": "#acct1", "type": "button", "text": "other.user@gmail.com"},
+            {"selector": "#acct2", "type": "button", "text": "rwonlineclasses@gmail.com"},
+        ],
+        "links": [],
+    }
+    g_match = detect_human_verification_gate(
+        "",
+        "https://accounts.google.com/o/oauth2/v2/auth",
+        "Sign in - Google Accounts",
+        dom_snapshot=chooser_dom_match,
+        allow_oauth_consent=True,
+        expected_email="rwonlineclasses@gmail.com",
+    )
+    assert g_match["gated"] is False
+
+    # _ensure_google_signin_if_requested targets AccountChooser?Email=<expected_email> and fills only email input
+    nav_urls = []
+    filled_values = []
+
+    class FakeLocator:
+        def __init__(self):
+            self.first = self
+
+        def count(self):
+            return 1
+
+        def input_value(self):
+            return ""
+
+        def fill(self, val):
+            filled_values.append(val)
+
+    class FakePage:
+        def locator(self, selector):
+            assert 'input[type="email"]' in selector
+            return FakeLocator()
+
+        def wait_for_timeout(self, _ms):
+            return None
+
+        def evaluate(self, _js):
+            return False
+
+    cookie_calls = {"n": 0}
+
+    def fake_has_cookies(_ctx):
+        cookie_calls["n"] += 1
+        return cookie_calls["n"] >= 2
+
+    monkeypatch.setattr(runner, "_has_google_session_cookies", fake_has_cookies)
+    monkeypatch.setattr(runner, "_navigate_resilient", lambda _p, url, _ref: nav_urls.append(url))
+    monkeypatch.setattr(runner, "_update_browser_hud", lambda *_a, **_kw: None)
+
+    ok = runner._ensure_google_signin_if_requested(object(), FakePage(), expected_email="rwonlineclasses@gmail.com", wait_seconds=5)
+    assert ok is True
+    assert nav_urls == ["https://accounts.google.com/AccountChooser?Email=rwonlineclasses%40gmail.com"]
+    assert filled_values == ["rwonlineclasses@gmail.com"]
+
+

@@ -17,6 +17,7 @@ Supports rock-solid Signup & Login workflows across real websites:
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import os
 import re
@@ -26,7 +27,7 @@ import tempfile
 import time
 import webbrowser
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 from rich.console import Console
@@ -934,6 +935,70 @@ def _has_google_session_cookies(context: Any) -> bool:
         return False
 
 
+def _ensure_google_signin_if_requested(
+    context: Any,
+    page: Any,
+    expected_email: str = "",
+    wait_seconds: int = 300,
+) -> bool:
+    """
+    When user explicitly enables `--google-oauth` and Chrome has no active Google session yet,
+    open `accounts.google.com` for `expected_email` and wait for the user to sign in manually
+    in visible Chrome (never automates Google passwords). Returns True if Google session is active.
+    """
+    if _has_google_session_cookies(context):
+        return True
+    norm_email = str(expected_email or "").strip()
+    target_label = f" ({norm_email})" if norm_email else ""
+    console.print(
+        f"[bold yellow]⏸ Google Sign-In requested (--google-oauth):[/bold yellow] "
+        f"Please sign into your project Google account{target_label} in the open Chrome window. "
+        "Automation will start automatically once signed in (or click 'Skip Site' in HUD to continue without Google)."
+    )
+    signin_url = (
+        f"https://accounts.google.com/AccountChooser?Email={quote(norm_email)}"
+        if norm_email
+        else "https://accounts.google.com/"
+    )
+    _navigate_resilient(page, signin_url, "")
+    if norm_email:
+        try:
+            email_loc = page.locator('input[type="email"]:visible').first
+            if email_loc.count() > 0 and not (email_loc.input_value() or "").strip():
+                email_loc.fill(norm_email)
+        except Exception:
+            pass
+    hud_msg = (
+        f"Sign into Google account: {norm_email}"
+        if norm_email
+        else "Sign into your Google account in Chrome to enable Continue with Google"
+    )
+    deadline = time.time() + wait_seconds
+    while time.time() < deadline:
+        if _has_google_session_cookies(context):
+            console.print(
+                f"[bold green]✓ Google account{target_label} signed in — starting campaign with Continue with Google![/bold green]"
+            )
+            return True
+        rem = max(1, int(deadline - time.time()))
+        _update_browser_hud(
+            page,
+            "Google Sign-In Setup",
+            f"{hud_msg} ({rem}s)",
+            color="#0284c7",
+            show_skip=True,
+        )
+        page.wait_for_timeout(1000)
+        try:
+            if page.evaluate("() => Boolean(window.__lpSkipTask)"):
+                page.evaluate("() => { window.__lpSkipTask = false; }")
+                console.print("[yellow]⏭ Continuing without Google Sign-In.[/yellow]")
+                return False
+        except Exception:
+            pass
+    return _has_google_session_cookies(context)
+
+
 def _wait_for_mail_verification(
     context: Any,
     page: Any,
@@ -1240,7 +1305,14 @@ def _execute_single_task_playwright(
             return _close_extra_tabs(context, page, pre_task_pages)
 
         allow_oauth_consent = bool(prefer_google_oauth and effective_kit.get("permit_google_oauth", True))
-        gate = detect_human_verification_gate("", page.url, title_now, dom_snapshot=snapshot, allow_oauth_consent=allow_oauth_consent)
+        gate = detect_human_verification_gate(
+            "",
+            page.url,
+            title_now,
+            dom_snapshot=snapshot,
+            allow_oauth_consent=allow_oauth_consent,
+            expected_email=email_used,
+        )
         defer_inline_captcha_until_filled = False
         if gate["gated"] and gate.get("gate_type") == "CAPTCHA":
             pre_plan = plan_form_actions(
@@ -1675,7 +1747,14 @@ def _execute_single_task_playwright(
             same_form_still_stuck = (not url_changed) and (after_fp == plan.get("form_fingerprint", "")) and not has_success_banner
 
             if clicked_submit and not same_form_still_stuck:
-                sso_check = detect_human_verification_gate("", page.url, after_snap.get("page_title") or "", dom_snapshot=after_snap, allow_oauth_consent=allow_oauth_consent)
+                sso_check = detect_human_verification_gate(
+                    "",
+                    page.url,
+                    after_snap.get("page_title") or "",
+                    dom_snapshot=after_snap,
+                    allow_oauth_consent=allow_oauth_consent,
+                    expected_email=email_used,
+                )
                 if not (sso_check["gated"] and sso_check.get("gate_type") == "SSO_LOGIN_WALL"):
                     form_advanced_after_submit = True
                     if auth_screen in ("LOGIN", "SIGNUP"):
@@ -1852,6 +1931,20 @@ def _create_isolated_profile_dir(campaign_id: str) -> str:
     """Create a fresh temporary Chrome profile directory so campaigns never share cookies/storage."""
     safe_cid = re.sub(r"[^a-zA-Z0-9_-]", "", str(campaign_id or "camp"))[:24] or "camp"
     return tempfile.mkdtemp(prefix=f"lp_agent_{safe_cid}_")
+
+
+def _profile_dir_for_email(base_profile_dir: str, email: str) -> str:
+    """
+    Return a dedicated persistent Chrome profile directory scoped to `email`
+    so different projects' Google accounts never mix in one shared profile.
+    Leaves the user's legacy `base_profile_dir` untouched.
+    """
+    norm_email = str(email or "").strip().lower()
+    if not norm_email:
+        return base_profile_dir
+    parent_dir = os.path.dirname(os.path.abspath(base_profile_dir)) or "./data"
+    digest = hashlib.sha256(norm_email.encode("utf-8")).hexdigest()[:12]
+    return os.path.join(parent_dir, "agent_browser_profiles", f"acct_{digest}")
 
 
 def _cleanup_isolated_profile_dir(profile_path: str) -> None:
@@ -2074,7 +2167,12 @@ def run_local_browser_agent(
         return
 
     current_task_id: Optional[str] = None
-    active_profile_dir = _create_isolated_profile_dir(campaign_id) if isolated_profile else profile_dir
+    expected_email = str(camp_kit.get("contact_email") or "").strip()
+    active_profile_dir = (
+        _create_isolated_profile_dir(campaign_id)
+        if isolated_profile
+        else _profile_dir_for_email(profile_dir, expected_email)
+    )
     try:
         with sync_playwright() as pw:
             try:
@@ -2088,10 +2186,16 @@ def run_local_browser_agent(
             # Never automatically enable Google OAuth solely because Chrome has Google cookies;
             # require explicit --google-oauth opt-in.
             use_google_oauth = bool(google_oauth)
+            if use_google_oauth and not headless and not skip_gated:
+                use_google_oauth = _ensure_google_signin_if_requested(
+                    context,
+                    page,
+                    expected_email=expected_email,
+                )
             if use_google_oauth:
-                console.print("[bold cyan]↳ Google Session detected/enabled — agent will prefer 1-click Continue with Google where available![/bold cyan]")
+                console.print("[bold cyan]↳ Google OAuth mode active — agent will prefer Continue with Google where available![/bold cyan]")
             else:
-                console.print("[dim]Tip: Sign into Gmail once in this Chrome profile to unlock 1-click Continue with Google (--google-oauth).[/dim]")
+                console.print("[dim]Tip: Pass --google-oauth to sign into Google first and prefer 'Continue with Google' on supported sites.[/dim]")
             opened_first_task_tab = False
             try:
                 while True:
