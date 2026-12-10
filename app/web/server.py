@@ -7489,10 +7489,13 @@ def _is_production_env() -> bool:
     return env == "production"
 
 
-def _has_dashboard_password_configured() -> bool:
-    h = (os.environ.get("LINKPILOT_DASHBOARD_PASSWORD_HASH") or getattr(settings, "LINKPILOT_DASHBOARD_PASSWORD_HASH", "") or "").strip()
-    p = (os.environ.get("LINKPILOT_DASHBOARD_PASSWORD") or getattr(settings, "LINKPILOT_DASHBOARD_PASSWORD", "") or "").strip()
-    return bool(h or p)
+def _is_dashboard_auth_required() -> bool:
+    if _is_production_env():
+        return True
+    raw = os.environ.get("LINKPILOT_DASHBOARD_AUTH_REQUIRED")
+    if raw is not None:
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return bool(getattr(settings, "LINKPILOT_DASHBOARD_AUTH_REQUIRED", False))
 
 
 def _verify_dashboard_password(candidate: str) -> bool:
@@ -7824,7 +7827,7 @@ def handle_web_request(
             is_worker = _is_agent_request_authorized(headers)
             is_admin = _is_agent_admin_authorized(headers)
             dash_sess = _validate_dashboard_session(headers)
-            open_dev_dash = (not _is_production_env()) and (not _has_dashboard_password_configured())
+            open_dev_dash = not _is_dashboard_auth_required()
             if not (is_worker or is_admin or dash_sess or open_dev_dash):
                 return int(HTTPStatus.UNAUTHORIZED), "application/json; charset=utf-8", {
                     "status": "FAILED",
@@ -8051,8 +8054,7 @@ def handle_web_request(
             is_admin = _is_agent_admin_authorized(headers)
             dash_sess = _validate_dashboard_session(headers)
             open_dev_dash = (
-                (not _is_production_env())
-                and (not _has_dashboard_password_configured())
+                (not _is_dashboard_auth_required())
                 and path in ("/api/agent/autofill-project", "/api/agent/campaigns", "/api/agent/update-task")
             )
 

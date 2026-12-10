@@ -42,6 +42,10 @@ class Settings(BaseSettings):
         default="",
         description="Optional PBKDF2-SHA256 hash (pbkdf2_sha256$salt_hex$hash_hex) for dashboard login"
     )
+    LINKPILOT_DASHBOARD_AUTH_REQUIRED: bool = Field(
+        default=False,
+        description="Require dashboard password login for Web UI /api/agent/* calls (always enforced in production)"
+    )
     LINKPILOT_DASHBOARD_SESSION_TTL_SECONDS: int = Field(
         default=3600,
         description="Dashboard session lifetime in seconds"
