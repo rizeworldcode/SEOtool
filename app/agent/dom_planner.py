@@ -1092,7 +1092,13 @@ def _pick_google_oauth_cta(
             combo = f"{txt} {href}".lower()
             sel = str(lnk.get("selector") or "").strip()
             sig = f"lnk:{href[:80]}"
-            if (sel or href) and sig not in clicked_sigs and (kw in txt.lower() or "accounts.google.com/o/oauth" in combo or "/auth/google" in combo):
+            if (sel or href) and sig not in clicked_sigs and (
+                kw in txt.lower()
+                or "accounts.google.com/o/oauth" in combo
+                or "/auth/google" in combo
+                or "/oauth/google" in combo
+                or "provider=google" in combo
+            ):
                 return {"kind": "link", "selector": sel, "sig": sig, "label": txt or "Continue with Google", "href": href}
     return None
 
