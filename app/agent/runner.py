@@ -441,10 +441,12 @@ class AgentApiClient:
     def __init__(self, server_url: str, api_token: str = "", worker_id: str = ""):
         self.base_url = server_url.rstrip("/")
         self.worker_id = worker_id
+        from app.config.settings import settings
         token = (
             api_token
             or os.environ.get("LINKPILOT_AGENT_API_TOKEN", "")
             or os.environ.get("LP_AGENT_API_TOKEN", "")
+            or getattr(settings, "LINKPILOT_AGENT_API_TOKEN", "")
         ).strip()
         headers: Dict[str, str] = {}
         if token:
