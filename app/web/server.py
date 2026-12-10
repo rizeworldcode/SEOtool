@@ -4790,7 +4790,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <button type="button" class="bulk-clear-btn" style="padding: 0.35rem 0.75rem; font-size: 0.76rem;" onclick="toggleAgentCampaignPanel()">Close</button>
           </div>
 
-          <div id="agentDashboardAuthBar" style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-top: 0.75rem; padding: 0.55rem 0.75rem; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px;">
+          <div id="agentDashboardAuthBar" style="display: none; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-top: 0.75rem; padding: 0.55rem 0.75rem; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px;">
             <span id="agentAuthStatusLabel" style="font-size: 0.8rem; font-weight: 700; color: #475569;">&#x1F512; Unlock Dashboard Session</span>
             <input type="password" id="agentDashboardPwdInput" placeholder="Dashboard password" style="flex: 1; min-width: 180px; max-width: 260px; padding: 0.4rem 0.7rem; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 0.82rem;" />
             <button type="button" id="agentDashboardLoginBtn" class="bulk-clear-btn" style="padding: 0.4rem 0.8rem; font-size: 0.8rem; font-weight: 700;" onclick="dashboardLogin()">Unlock</button>
@@ -7489,6 +7489,12 @@ def _is_production_env() -> bool:
     return env == "production"
 
 
+def _has_dashboard_password_configured() -> bool:
+    h = (os.environ.get("LINKPILOT_DASHBOARD_PASSWORD_HASH") or getattr(settings, "LINKPILOT_DASHBOARD_PASSWORD_HASH", "") or "").strip()
+    p = (os.environ.get("LINKPILOT_DASHBOARD_PASSWORD") or getattr(settings, "LINKPILOT_DASHBOARD_PASSWORD", "") or "").strip()
+    return bool(h or p)
+
+
 def _verify_dashboard_password(candidate: str) -> bool:
     """
     Verify dashboard password using PBKDF2-HMAC-SHA256 + constant-time comparison.
@@ -7818,7 +7824,8 @@ def handle_web_request(
             is_worker = _is_agent_request_authorized(headers)
             is_admin = _is_agent_admin_authorized(headers)
             dash_sess = _validate_dashboard_session(headers)
-            if not (is_worker or is_admin or dash_sess):
+            open_dev_dash = (not _is_production_env()) and (not _has_dashboard_password_configured())
+            if not (is_worker or is_admin or dash_sess or open_dev_dash):
                 return int(HTTPStatus.UNAUTHORIZED), "application/json; charset=utf-8", {
                     "status": "FAILED",
                     "error_message": "Unauthorized: authentication required.",
@@ -8043,8 +8050,13 @@ def handle_web_request(
             is_worker = _is_agent_request_authorized(headers)
             is_admin = _is_agent_admin_authorized(headers)
             dash_sess = _validate_dashboard_session(headers)
+            open_dev_dash = (
+                (not _is_production_env())
+                and (not _has_dashboard_password_configured())
+                and path in ("/api/agent/autofill-project", "/api/agent/campaigns", "/api/agent/update-task")
+            )
 
-            if not (is_worker or is_admin or dash_sess):
+            if not (is_worker or is_admin or dash_sess or open_dev_dash):
                 return int(HTTPStatus.UNAUTHORIZED), "application/json; charset=utf-8", {
                     "status": "FAILED",
                     "error_message": "Unauthorized: valid credentials required.",

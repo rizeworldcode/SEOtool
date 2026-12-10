@@ -176,6 +176,7 @@ def test_campaign_store_encryption_masking_and_migration(monkeypatch):
 def test_api_authentication_and_task_authorization(monkeypatch):
     from app.web.server import handle_web_request
 
+    monkeypatch.setenv("LINKPILOT_ENV", "production")
     monkeypatch.setenv("LINKPILOT_MASTER_KEY", "phase21-api-master-key-32-bytes-ok!")
     monkeypatch.setenv("LINKPILOT_AGENT_API_TOKEN", "super-secret-agent-token-12345")
     valid_hdr = {"Authorization": "Bearer super-secret-agent-token-12345"}
