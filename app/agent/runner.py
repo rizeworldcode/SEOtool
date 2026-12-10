@@ -119,8 +119,16 @@ DOM_EXTRACTION_JS = """
       visibleCaptchaReason = 'hCaptcha verification visible';
     } else if (el.tagName.toLowerCase() === 'altcha-widget') {
       visibleCaptchaReason = 'Altcha verification visible';
+    } else if (src.includes('solvemedia') || src.includes('captcha')) {
+      visibleCaptchaReason = 'Image CAPTCHA verification visible';
     }
   });
+  if (!visibleCaptchaReason) {
+    const capImg = document.querySelector('img[src*="captcha" i], img[alt*="captcha" i], [id*="solvemedia" i]');
+    if (capImg && isVisible(capImg)) {
+      visibleCaptchaReason = 'Image CAPTCHA verification visible';
+    }
+  }
 
   let hasOtpInputs = false;
   let otpFilledLen = 0;
@@ -317,6 +325,9 @@ SUBMISSION_SUCCESS_PHRASES = (
     "awaiting moderation",
     "your comment is awaiting",
     "successfully submitted",
+    "successfully registered",
+    "user successfully registered",
+    "registration successful",
     "account created",
     "welcome to",
     "onboarding",
@@ -846,23 +857,33 @@ def _wait_or_prompt_on_gate(
     return "defer"
 
 
-def _verify_live_backlink_in_html(html_text: str, project_kit: Dict[str, Any]) -> bool:
+def _verify_live_backlink_in_html(html_text: str, project_kit: Dict[str, Any], page_url: str = "") -> bool:
     """
     Verify that `project_kit['domain_name']` appears in a real rendered <a> href or visible body text
-    (never from <input> values, <script>, <style>, or <meta> tags).
+    (never from <input>, <textarea>, [contenteditable], <script>, <style>, or <meta> tags, and
+    never on draft/editor URLs like /new-story or when an error banner is active).
     """
     proj_domain = str(project_kit.get("domain_name") or "").lower().strip().removeprefix("www.")
     if not proj_domain or not html_text:
+        return False
+    url_low = (page_url or "").lower()
+    if any(ed in url_low for ed in ("/new-story", "/compose", "/post-ad", "/add-listing", "/submit", "/edit-profile", "/settings/profile")):
         return False
     try:
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(html_text[:350_000], "lxml")
         for a in soup.find_all("a", href=True):
+            if a.find_parent(attrs={"contenteditable": "true"}):
+                continue
             href = str(a.get("href") or "").lower()
             if proj_domain in href:
                 return True
         for tag in soup.find_all(["script", "style", "input", "textarea", "meta", "noscript"]):
             tag.decompose()
+        for ed in soup.find_all(attrs={"contenteditable": "true"}):
+            ed.decompose()
+        for tb in soup.find_all(attrs={"role": "textbox"}):
+            tb.decompose()
         vis_txt = (soup.body.get_text(" ", strip=True) if soup.body else soup.get_text(" ", strip=True)).lower()
         return f"//{proj_domain}" in vis_txt or f".{proj_domain}" in vis_txt
     except Exception:
@@ -1298,7 +1319,7 @@ def _execute_single_task_playwright(
                     playbook_path=playbook_path,
                 )
             try:
-                if _verify_live_backlink_in_html(page.content(), effective_kit):
+                if _verify_live_backlink_in_html(page.content(), effective_kit, page_url=page.url):
                     _update_browser_hud(page, task_label, "✓ Live backlink verified!", color="#22c55e")
                     _safe_api_update(
                         api, campaign_id, task_id,
@@ -1592,9 +1613,15 @@ def _execute_single_task_playwright(
                 last_validation_err = after_errs[0]
             after_err_blob = (" ".join(after_errs) + " " + after_vis_low[:1200]).lower()
 
+            url_changed = page.url.split("#google_vignette")[0] != url_before.split("#google_vignette")[0]
+            has_success_banner = any(phr in after_vis_low for phr in SUBMISSION_SUCCESS_PHRASES)
+            same_form_still_stuck = (not url_changed) and (after_fp == plan.get("form_fingerprint", "")) and not has_success_banner
+
             # Check immediate failure classification, smart error-to-action recovery & Signup <-> Login switch!
             err_action = analyze_page_error_and_action(after_err_blob, auth_screen=auth_screen, http_status=nav_status)
             act_code = err_action["action"]
+            if has_success_banner and act_code in ("PAUSE_REQUIRED_FIELD", "NONE"):
+                act_code = "NONE"
             if act_code in ("PAUSE_RATE_LIMIT", "PAUSE_ACCESS_DENIED", "PAUSE_LOCKED", "PAUSE_PASSWORD_POLICY", "PAUSE_REQUIRED_FIELD", "PAUSE_CAPTCHA"):
                 _safe_api_update(
                     api, campaign_id, task_id,
@@ -1678,7 +1705,7 @@ def _execute_single_task_playwright(
                         authenticated_ok = True
 
             try:
-                if _verify_live_backlink_in_html(page.content(), effective_kit):
+                if _verify_live_backlink_in_html(page.content(), effective_kit, page_url=page.url):
                     _update_browser_hud(page, task_label, "✓ Live backlink verified!", color="#22c55e")
                     _safe_api_update(
                         api, campaign_id, task_id,

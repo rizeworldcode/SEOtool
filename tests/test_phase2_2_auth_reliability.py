@@ -400,18 +400,20 @@ def test_error_action_analyzer_live_link_precision_and_google_fallback():
     from app.agent.runner import _verify_live_backlink_in_html
 
     assert analyze_page_error_and_action("Username is taken, please choose another", "SIGNUP")["action"] == "RETRY_NEW_USERNAME"
+    assert analyze_page_error_and_action("This username has already been taken.", "SIGNUP")["action"] == "RETRY_NEW_USERNAME"
+    assert analyze_page_error_and_action("Invalid email/username or password.", "LOGIN")["action"] == "PAUSE_WRONG_PASSWORD"
     assert analyze_page_error_and_action("Please enter a valid URL starting with https://", "SUBMISSION_FORM")["action"] == "RETRY_URL_FORMAT"
     assert analyze_page_error_and_action("Password must contain at least 8 characters and 1 uppercase letter", "SIGNUP")["action"] == "PAUSE_PASSWORD_POLICY"
     assert analyze_page_error_and_action("Website field is required", "SUBMISSION_FORM")["action"] == "PAUSE_REQUIRED_FIELD"
     assert analyze_page_error_and_action("Email already exists", "SIGNUP")["action"] == "SWITCH_TO_LOGIN"
     assert analyze_page_error_and_action("Invalid email or password", "LOGIN")["action"] == "PAUSE_WRONG_PASSWORD"
 
-    # _verify_live_backlink_in_html must NEVER trigger on <input value=...> or <script>
-    input_only_html = '<html><body><form><input type="url" value="https://examplebrand.com/"></form><script>var u="https://examplebrand.com/";</script></body></html>'
+    # _verify_live_backlink_in_html must NEVER trigger on <input>, [contenteditable], <script>, or /new-story editor URLs
+    input_only_html = '<html><body><form><input type="url" value="https://examplebrand.com/"></form><div contenteditable="true">https://examplebrand.com/</div><script>var u="https://examplebrand.com/";</script></body></html>'
     assert _verify_live_backlink_in_html(input_only_html, {"domain_name": "examplebrand.com"}) is False
-
     real_link_html = '<html><body><p>Profile: <a href="https://examplebrand.com/">ExampleBrand</a></p></body></html>'
-    assert _verify_live_backlink_in_html(real_link_html, {"domain_name": "examplebrand.com"}) is True
+    assert _verify_live_backlink_in_html(real_link_html, {"domain_name": "examplebrand.com"}, page_url="https://medium.com/new-story") is False
+    assert _verify_live_backlink_in_html(real_link_html, {"domain_name": "examplebrand.com"}, page_url="https://medium.com/@user/my-post") is True
 
     # Google-only auth page surfaces Google OAuth when explicitly opted in (prefer_google_oauth=True)
     google_only_dom = {

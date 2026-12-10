@@ -34,5 +34,14 @@
     "platform_family": "classifieds",
     "success_count": 0,
     "updated_at": "2026-12-07T09:40:33.559439+00:00"
+  },
+  "medium.com": {
+    "auth_url": "https://medium.com/",
+    "domain": "medium.com",
+    "last_status": "LIVE_VERIFIED",
+    "platform_family": "web2_blog",
+    "profile_or_submit_url": "https://medium.com/new-story",
+    "success_count": 1,
+    "updated_at": "2026-12-10T06:46:56.743956+00:00"
   }
 }

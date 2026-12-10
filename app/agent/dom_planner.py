@@ -112,7 +112,10 @@ LOGIN_TO_SIGNUP_ERROR_MARKERS: tuple[str, ...] = (
 
 WRONG_PASSWORD_MARKERS: tuple[str, ...] = (
     "invalid email or password",
+    "invalid email/username or password",
+    "invalid username or password",
     "incorrect email or password",
+    "incorrect username or password",
     "wrong password",
     "incorrect password",
     "invalid password",
@@ -713,7 +716,9 @@ def analyze_page_error_and_action(
         return {"action": "SWITCH_TO_LOGIN", "reason": "Email already registered; switching to login"}
     if any(tok in low for tok in CAPTCHA_TEXT_MARKERS):
         return {"action": "PAUSE_CAPTCHA", "reason": "CAPTCHA verification error on page"}
-    if any(tok in low for tok in ("username is taken", "username already", "username unavailable", "username exists", "choose another username", "handle is taken")):
+    if re.search(r"(?:username|user name|handle).{0,32}(?:taken|exists|unavailable|in use|already|registered)", low) or any(
+        tok in low for tok in ("choose another username", "handle is taken", "username already")
+    ):
         return {"action": "RETRY_NEW_USERNAME", "reason": "Username already taken; trying alternate handle"}
     if any(tok in low for tok in ("password must", "password should", "password requires", "uppercase", "lowercase", "special character", "at least 8", "at least 6", "too short", "weak password")):
         return {"action": "PAUSE_PASSWORD_POLICY", "reason": "Site password policy not met; update password in Campaign Kit"}
