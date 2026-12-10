@@ -729,7 +729,7 @@ def test_cli_authority_check_and_db_invariance():
     assert sha_after == DATABASE_LINEAGE["post_m5_baseline"]
 
 
-def test_backlink_agent_campaign_queue_and_dom_planner():
+def test_backlink_agent_campaign_queue_and_dom_planner(monkeypatch):
     """
     Verify Option 1 Backlink Submission Agent end-to-end:
       - Dashboard includes `#agentCampaignPanel` and `#bulkOpenAgentBtn`
@@ -739,6 +739,9 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
       - Safe DOM planner maps fields accurately while strictly pausing on CAPTCHAs/Turnstile
       - `dataengine agent --help` preserves database invariance
     """
+    monkeypatch.setenv("LINKPILOT_MASTER_KEY", "unit-test-strong-master-key-32-bytes-ok!")
+    monkeypatch.setenv("LINKPILOT_AGENT_API_TOKEN", "unit-test-agent-api-token-secure")
+    auth_hdr = {"Authorization": "Bearer unit-test-agent-api-token-secure"}
     from app.agent.dom_planner import detect_human_verification_gate, plan_form_actions
     from app.agent.project_kit import extract_project_kit_from_html
 
@@ -773,7 +776,7 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
 
     # 3. Autofill API (offline mode)
     af_req = json.dumps({"project_url": "https://rizeworld.in", "fetch_live": False})
-    code, _, af_res = handle_web_request("POST", "/api/agent/autofill-project", raw_body=af_req)
+    code, _, af_res = handle_web_request("POST", "/api/agent/autofill-project", raw_body=af_req, headers=auth_hdr)
     assert code == 200
     assert af_res["status"] == "COMPLETED"
     assert af_res["project_kit"]["domain_name"] == "rizeworld.in"
@@ -800,7 +803,7 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
             },
         ],
     })
-    code, _, camp_res = handle_web_request("POST", "/api/agent/campaigns", raw_body=camp_req)
+    code, _, camp_res = handle_web_request("POST", "/api/agent/campaigns", raw_body=camp_req, headers=auth_hdr)
     assert code == 200
     camp_id = camp_res["campaign_id"]
     assert camp_res["summary"]["total"] == 2
@@ -809,7 +812,7 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
 
     # Claim Task #1
     code, _, claim1 = handle_web_request(
-        "POST", "/api/agent/next-task", raw_body=json.dumps({"campaign_id": camp_id, "worker_id": "pytest-worker"})
+        "POST", "/api/agent/next-task", raw_body=json.dumps({"campaign_id": camp_id, "worker_id": "pytest-worker"}), headers=auth_hdr
     )
     assert code == 200
     assert claim1["status"] == "OK"
@@ -824,17 +827,19 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
         raw_body=json.dumps({
             "campaign_id": camp_id,
             "task_id": t1_id,
+            "worker_id": "pytest-worker",
             "status": "LIVE_VERIFIED",
             "submitted_backlink_url": "https://about.me/rizeworld",
             "log_line": "Verified live profile backlink",
         }),
+        headers=auth_hdr,
     )
     assert code == 200
     assert upd1["task"]["status"] == "LIVE_VERIFIED"
 
     # Claim Task #2 -> NEEDS_USER_ACTION
     code, _, claim2 = handle_web_request(
-        "POST", "/api/agent/next-task", raw_body=json.dumps({"campaign_id": camp_id, "worker_id": "pytest-worker"})
+        "POST", "/api/agent/next-task", raw_body=json.dumps({"campaign_id": camp_id, "worker_id": "pytest-worker"}), headers=auth_hdr
     )
     assert claim2["status"] == "OK"
     t2_id = claim2["task"]["task_id"]
@@ -844,23 +849,25 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
         raw_body=json.dumps({
             "campaign_id": camp_id,
             "task_id": t2_id,
+            "worker_id": "pytest-worker",
             "status": "NEEDS_USER_ACTION",
             "notes": "Cloudflare Turnstile human verification detected",
         }),
+        headers=auth_hdr,
     )
 
     # Next claim should report QUEUE_EMPTY
     code, _, claim3 = handle_web_request(
-        "POST", "/api/agent/next-task", raw_body=json.dumps({"campaign_id": camp_id})
+        "POST", "/api/agent/next-task", raw_body=json.dumps({"campaign_id": camp_id, "worker_id": "pytest-worker"}), headers=auth_hdr
     )
     assert claim3["status"] == "QUEUE_EMPTY"
 
-    code, _, camp_state = handle_web_request("GET", f"/api/agent/campaigns/{camp_id}")
+    code, _, camp_state = handle_web_request("GET", f"/api/agent/campaigns/{camp_id}", headers=auth_hdr)
     assert code == 200
     assert camp_state["summary"]["completed_total"] == 1
     assert camp_state["summary"]["needs_user_action"] == 1
 
-    code, _, latest_state = handle_web_request("GET", "/api/agent/campaigns/latest")
+    code, _, latest_state = handle_web_request("GET", "/api/agent/campaigns/latest", headers=auth_hdr)
     assert code == 200
     assert latest_state["campaign_id"] == camp_id
 
@@ -882,7 +889,7 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
             ],
             "links": [],
         },
-        project_kit=kit,
+        project_kit={**kit, "birth_date": "1995-05-15"},
         submission_type="Profile Creation",
     )
     assert oauth_plan["mode"] == "CLICK_ELEMENT"
@@ -903,7 +910,7 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
             "buttons": [{"selector": "#submit_btn", "type": "submit", "text": "Submit Listing"}],
             "links": [],
         },
-        project_kit=kit,
+        project_kit={**kit, "authorize_terms_consent": True},
         submission_type="Business Listing",
     )
     assert plan["mode"] == "FILL_AND_SUBMIT"
@@ -928,7 +935,7 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
             ],
             "links": [],
         },
-        project_kit=kit,
+        project_kit={**kit, "birth_date": "1995-05-15"},
         submission_type="Pinterest / Behance",
     )
     dob_fill = next(f for f in pin_plan["fills"] if f["selector"] == "#birthdate")
@@ -949,7 +956,7 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
             "buttons": [{"selector": "#sub", "type": "submit", "text": "Sign up"}],
             "links": [],
         },
-        project_kit=kit,
+        project_kit={**kit, "birth_date": "1995-05-15"},
         submission_type="Profile Creation",
     )
     bl_vals = {f["selector"]: f["value"] for f in bl_plan["fills"]}
@@ -977,7 +984,7 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
     assert sso_gate["gated"] is True
     assert sso_gate["gate_type"] == "SSO_LOGIN_WALL"
 
-    code, _, reset_res = handle_web_request("POST", "/api/agent/reset-tasks", raw_body=json.dumps({"campaign_id": camp_id}))
+    code, _, reset_res = handle_web_request("POST", "/api/agent/reset-tasks", raw_body=json.dumps({"campaign_id": camp_id}), headers=auth_hdr)
     assert code == 200
     assert reset_res["reset_count"] == 1
 
@@ -1031,7 +1038,7 @@ def test_backlink_agent_campaign_queue_and_dom_planner():
         ],
     }
     assert classify_auth_screen(signup_dom, "https://example.com/register") == "SIGNUP"
-    su_plan = plan_form_actions(signup_dom, project_kit=override_kit, submission_type="Profile Creation", page_url="https://example.com/register")
+    su_plan = plan_form_actions(signup_dom, project_kit={**override_kit, "authorize_terms_consent": True}, submission_type="Profile Creation", page_url="https://example.com/register")
     su_vals = {f["selector"]: f["value"] for f in su_plan["fills"]}
     assert su_vals["#su_email"] == "mylogin@gmail.com"
     assert su_vals["#su_pwd1"] == "CustomPwd@2026"
@@ -1452,11 +1459,12 @@ def test_agent_auth_hardening_and_manual_gate_resume():
     assert probed == "https://example.com/register"
 
 
-def test_agent_playbooks_imap_and_phase2_platform_routing(tmp_path):
+def test_agent_playbooks_imap_and_phase2_platform_routing(tmp_path, monkeypatch):
     """
     Verify per-site playbook & credential vault persistence, IMAP OTP/link extraction,
     platform-family fingerprinting (XenForo, Osclass, WordPress), and Phase-2 dashboard probing.
     """
+    monkeypatch.setenv("LINKPILOT_MASTER_KEY", "unit-test-strong-master-key-32-bytes-ok!")
     from app.agent.dom_planner import detect_platform_family
     from app.agent.email_verifier import extract_otp_and_verify_link_from_text, infer_imap_host
     from app.agent.runner import _probe_post_auth_dashboard_url
@@ -1548,7 +1556,7 @@ def test_agent_playbooks_imap_and_phase2_platform_routing(tmp_path):
     assert compute_db_sha256("./data/linkpilot.db") == sha_before
 
 
-def test_agent_log_fixes_classification_traps_city_and_reset_all():
+def test_agent_log_fixes_classification_traps_city_and_reset_all(monkeypatch):
     """
     Verify real-log fixes:
     1) `/login` page with navbar 'Register' button stays LOGIN (never SIGNUP).
@@ -1559,6 +1567,7 @@ def test_agent_log_fixes_classification_traps_city_and_reset_all():
     6) `reset_unfinished_agent_tasks(..., include_submitted=True)` resets SUBMITTED/SKIPPED tasks.
     """
     from app.agent.campaign_store import create_agent_campaign, reset_unfinished_agent_tasks, update_agent_task
+    monkeypatch.setenv("LINKPILOT_MASTER_KEY", "unit-test-strong-master-key-32-bytes-ok!")
     from app.agent.dom_planner import classify_auth_screen, detect_human_verification_gate, plan_form_actions
     from app.agent.runner import _probe_direct_auth_url
 
@@ -1805,7 +1814,7 @@ def test_agent_mail_wait_new_tabs_and_google_oauth_hybrid():
         ],
         "links": [],
     }
-    chooser_gate = detect_human_verification_gate("", "https://accounts.google.com/o/oauth2/v2/auth", "Sign in - Google Accounts", dom_snapshot=chooser_dom)
+    chooser_gate = detect_human_verification_gate("", "https://accounts.google.com/o/oauth2/v2/auth", "Sign in - Google Accounts", dom_snapshot=chooser_dom, allow_oauth_consent=True)
     assert chooser_gate["gated"] is False
     ch_plan = plan_form_actions(chooser_dom, project_kit=kit, submission_type="Web 2.0 Blogs", page_url="https://accounts.google.com/o/oauth2/v2/auth", prefer_google_oauth=True)
     assert ch_plan["nav_selector"] == "#acc_rize"
@@ -1813,3 +1822,86 @@ def test_agent_mail_wait_new_tabs_and_google_oauth_hybrid():
 
     # 4. _has_google_session_cookies detects active Google session
     assert _has_google_session_cookies(ctx) is True
+
+
+def test_agent_auth_benchmark_patterns_from_live_logs():
+    """
+    Verify real-site auth patterns captured from live logs:
+    1) OAuth callback URL containing 'accounts.google.com' in query string does NOT trigger SSO_LOGIN_WALL.
+    2) Dual-form URL (`heyzine.com/admin#login`) classifies as LOGIN and scopes fills ONLY to the Login form_idx.
+    3) Logged-in Account Settings (`/web/account`) with email+phone+country is SUBMISSION_FORM, NOT AUTH_EMAIL_STEP.
+    4) Auth hash routes (`u.pcloud.link/#/login`) do NOT fall back to origin root `/` in `_probe_direct_auth_url`.
+    """
+    from app.agent.dom_planner import classify_auth_screen, detect_human_verification_gate, plan_form_actions
+    from app.agent.runner import _probe_direct_auth_url
+
+    kit = {
+        "project_url": "https://rizemetricstool.com/",
+        "domain_name": "rizemetricstool.com",
+        "brand_name": "Rize Metrics",
+        "contact_email": "rizemetricstool@gmail.com",
+        "signup_password": "TestPassword@2026",
+        "phone": "+919876543210",
+    }
+
+    # 1. Third-party OAuth callback URL with accounts.google.com in query param != SSO wall
+    cb_gate = detect_human_verification_gate(
+        "",
+        "https://www.slideserve.com/auth/callback?iss=https://accounts.google.com",
+        "SlideServe",
+        dom_snapshot={"visible_captcha_reason": "", "captcha_solved": False, "visible_text_sample": ""},
+    )
+    assert cb_gate["gated"] is False
+
+    # 2. Dual-form page (Form 0 Signup, Form 1 Login) on `#login` URL -> picks ONLY Form 1 Login!
+    dual_form_dom = {
+        "page_title": "Heyzine Admin",
+        "h1": "Account Access",
+        "fields": [
+            {"selector": "#s_em", "form_idx": 0, "tag": "input", "type": "email", "name": "email"},
+            {"selector": "#s_pw1", "form_idx": 0, "tag": "input", "type": "password", "name": "password", "autocomplete": "new-password"},
+            {"selector": "#s_pw2", "form_idx": 0, "tag": "input", "type": "password", "name": "confirm_password"},
+            {"selector": "#l_em", "form_idx": 1, "tag": "input", "type": "email", "name": "email"},
+            {"selector": "#l_pw", "form_idx": 1, "tag": "input", "type": "password", "name": "password", "autocomplete": "current-password"},
+        ],
+        "buttons": [
+            {"selector": "#s_sub", "form_idx": 0, "type": "submit", "text": "Create Account"},
+            {"selector": "#l_sub", "form_idx": 1, "type": "submit", "text": "Log In"},
+        ],
+        "links": [],
+    }
+    assert classify_auth_screen(dual_form_dom, "https://heyzine.com/admin#login") == "LOGIN"
+    dual_plan = plan_form_actions(dual_form_dom, project_kit=kit, submission_type="Editorial / Outreach Only", page_url="https://heyzine.com/admin#login")
+    assert dual_plan["auth_screen"] == "LOGIN"
+    assert [f["selector"] for f in dual_plan["fills"]] == ["#l_em", "#l_pw"]
+    assert dual_plan["submit_selector"] == "#l_sub"
+
+    # 3. Logged-in Account Settings (`/web/account`) with email+name+phone -> NOT AUTH_EMAIL_STEP
+    acct_dom = {
+        "page_title": "Account Settings",
+        "h1": "Account",
+        "fields": [
+            {"selector": "#em", "form_idx": 0, "tag": "input", "type": "email", "name": "email"},
+            {"selector": "#nm", "form_idx": 0, "tag": "input", "type": "text", "name": "name"},
+            {"selector": "#ph", "form_idx": 0, "tag": "input", "type": "tel", "name": "phone"},
+        ],
+        "buttons": [{"selector": "#save_btn", "form_idx": 0, "type": "submit", "text": "Save"}],
+        "links": [],
+    }
+    assert classify_auth_screen(acct_dom, "https://jottacloud.com/web/account") != "AUTH_EMAIL_STEP"
+
+    # 4. Hash auth route `#/login` never probes back to `/`
+    seen_req_urls = []
+
+    class FakeReq:
+        def get(self, url, timeout=3000):
+            seen_req_urls.append(url)
+            class R:
+                status = 404
+            return R()
+
+    class FakeCtx:
+        request = FakeReq()
+
+    _probe_direct_auth_url(FakeCtx(), None, "https://u.pcloud.link/#/login", set())
+    assert "https://u.pcloud.link/" not in seen_req_urls

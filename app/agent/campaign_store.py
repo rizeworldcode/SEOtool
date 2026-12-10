@@ -20,6 +20,12 @@ from loguru import logger
 from app.authority.ondemand import normalize_user_target
 from app.authority.submission_classifier import detect_submission_opportunity
 from app.database.mongo_store import _get_mongo_db, canonicalize_unique_url_key
+from app.security.crypto import (
+    ENCRYPTED_PREFIX,
+    decrypt_vault_value,
+    encrypt_vault_value,
+    validate_master_key,
+)
 
 _STORE_LOCK = threading.Lock()
 _RAM_CAMPAIGNS: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
@@ -115,11 +121,17 @@ def create_agent_campaign(
         }
         clean_tasks.append(task_doc)
 
+    stored_kit = dict(project_kit)
+    raw_pwd = str(stored_kit.get("signup_password") or "").strip()
+    if raw_pwd and raw_pwd != "********":
+        stored_kit["signup_password_enc"] = encrypt_vault_value(raw_pwd)
+        stored_kit["signup_password"] = "********"
+
     campaign_doc: Dict[str, Any] = {
         "campaign_id": campaign_id,
-        "project_url": project_kit.get("project_url") or "",
-        "brand_name": project_kit.get("brand_name") or "",
-        "project_kit": dict(project_kit),
+        "project_url": stored_kit.get("project_url") or "",
+        "brand_name": stored_kit.get("brand_name") or "",
+        "project_kit": stored_kit,
         "status": "READY" if clean_tasks else "EMPTY",
         "created_at": now_iso,
         "updated_at": now_iso,
@@ -217,7 +229,13 @@ def get_agent_campaign(campaign_id: str, include_secrets: bool = False) -> Optio
             return None
         tasks_copy = [dict(t) for t in (_RAM_TASKS.get(campaign_id) or [])]
         kit_copy = dict(c_doc.get("project_kit") or {})
-        if not include_secrets and kit_copy.get("signup_password"):
+        enc_pwd = str(kit_copy.pop("signup_password_enc", "") or "")
+        if include_secrets:
+            if enc_pwd:
+                kit_copy["signup_password"] = decrypt_vault_value(enc_pwd)
+            elif str(kit_copy.get("signup_password") or "").startswith(ENCRYPTED_PREFIX):
+                kit_copy["signup_password"] = decrypt_vault_value(str(kit_copy["signup_password"]))
+        elif kit_copy.get("signup_password") or enc_pwd:
             kit_copy["signup_password"] = "********"
         summary = _compute_task_summary(tasks_copy)
         camp_status = c_doc.get("status") or "READY"
@@ -257,6 +275,11 @@ def claim_next_agent_task(
         if not c_doc:
             return {"status": "NOT_FOUND", "error_message": f"Campaign not found: {campaign_id}"}
         project_kit = dict(c_doc.get("project_kit") or {})
+        enc_pwd = str(project_kit.pop("signup_password_enc", "") or "")
+        if enc_pwd:
+            project_kit["signup_password"] = decrypt_vault_value(enc_pwd)
+        elif str(project_kit.get("signup_password") or "").startswith(ENCRYPTED_PREFIX):
+            project_kit["signup_password"] = decrypt_vault_value(str(project_kit["signup_password"]))
         tasks = _RAM_TASKS.get(campaign_id) or []
         for t in tasks:
             if t.get("status") == "PENDING":
@@ -316,6 +339,8 @@ def update_agent_task(
     submitted_backlink_url: str = "",
     notes: str = "",
     log_line: str = "",
+    worker_id: Optional[str] = None,
+    allow_admin_override: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Update a campaign task's execution status, proof URL, and step log."""
     norm_status = (status or "PENDING").strip().upper()
@@ -333,6 +358,17 @@ def update_agent_task(
             return None
         for t in tasks:
             if t.get("task_id") == task_id:
+                assigned_worker = str(t.get("worker_id") or "").strip()
+                if (
+                    not allow_admin_override
+                    and worker_id is not None
+                    and t.get("status") == "RUNNING"
+                    and assigned_worker
+                    and assigned_worker != worker_id
+                ):
+                    raise PermissionError(
+                        f"Task {task_id} is currently claimed by another worker."
+                    )
                 t["status"] = norm_status
                 t["updated_at"] = now_iso
                 if submitted_backlink_url:
@@ -410,3 +446,88 @@ def reset_unfinished_agent_tasks(campaign_id: str, include_submitted: bool = Fal
         except Exception as exc:
             logger.debug(f"MongoDB reset_unfinished skipped: {exc}")
     return reset_count
+
+
+def migrate_legacy_campaigns() -> Dict[str, Any]:
+    """
+    Safely and idempotently encrypt plaintext `signup_password` fields in both RAM
+    and MongoDB `agent_campaigns`, creating a MongoDB backup before modifying records.
+    Returns counts only — never secrets.
+    """
+    validate_master_key()
+    scanned = 0
+    migrated = 0
+    already = 0
+    failed = 0
+    now_iso = _utc_now()
+
+    with _STORE_LOCK:
+        for cid, c_doc in list(_RAM_CAMPAIGNS.items()):
+            scanned += 1
+            kit = dict(c_doc.get("project_kit") or {})
+            raw_pwd = str(kit.get("signup_password") or "").strip()
+            enc_pwd = str(kit.get("signup_password_enc") or "").strip()
+            if enc_pwd and (not raw_pwd or raw_pwd == "********"):
+                already += 1
+                continue
+            if raw_pwd and raw_pwd != "********":
+                try:
+                    plain = decrypt_vault_value(raw_pwd) if raw_pwd.startswith(ENCRYPTED_PREFIX) else raw_pwd
+                    enc = encrypt_vault_value(plain)
+                    if decrypt_vault_value(enc) != plain:
+                        raise ValueError("Round-trip verification failed")
+                    kit["signup_password_enc"] = enc
+                    kit["signup_password"] = "********"
+                    c_doc["project_kit"] = kit
+                    c_doc["updated_at"] = now_iso
+                    migrated += 1
+                except Exception:
+                    failed += 1
+            else:
+                already += 1
+
+    db = _get_mongo_db()
+    if db is not None:
+        try:
+            docs = list(db["agent_campaigns"].find({}))
+            for doc in docs:
+                cid = str(doc.get("campaign_id") or "")
+                kit = dict(doc.get("project_kit") or {})
+                raw_pwd = str(kit.get("signup_password") or "").strip()
+                enc_pwd = str(kit.get("signup_password_enc") or "").strip()
+                if enc_pwd and (not raw_pwd or raw_pwd == "********"):
+                    continue
+                if raw_pwd and raw_pwd != "********":
+                    scanned += 1
+                    try:
+                        # Backup original document before modifying
+                        backup_doc = {k: v for k, v in doc.items() if k != "_id"}
+                        backup_doc["backed_up_at"] = now_iso
+                        db["agent_campaigns_backup"].update_one(
+                            {"campaign_id": cid},
+                            {"$setOnInsert": backup_doc},
+                            upsert=True,
+                        )
+                        plain = decrypt_vault_value(raw_pwd) if raw_pwd.startswith(ENCRYPTED_PREFIX) else raw_pwd
+                        enc = encrypt_vault_value(plain)
+                        if decrypt_vault_value(enc) != plain:
+                            raise ValueError("Round-trip verification failed")
+                        kit["signup_password_enc"] = enc
+                        kit["signup_password"] = "********"
+                        db["agent_campaigns"].update_one(
+                            {"campaign_id": cid},
+                            {"$set": {"project_kit": kit, "updated_at": now_iso}},
+                        )
+                        migrated += 1
+                    except Exception:
+                        failed += 1
+        except Exception as exc:
+            logger.warning(f"MongoDB campaign migration note: {exc}")
+
+    return {
+        "status": "MIGRATED" if failed == 0 else "PARTIAL",
+        "campaigns_scanned": scanned,
+        "campaigns_migrated": migrated,
+        "already_migrated": already,
+        "failed": failed,
+    }

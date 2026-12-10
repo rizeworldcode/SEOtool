@@ -3,6 +3,7 @@ CLI interface for LinkPilot Data Engine (dataengine).
 Provides commands for source discovery, Common Crawl downloading/extraction,
 job monitoring, and data exports.
 """
+import os
 import sys
 from typing import Optional
 import typer
@@ -941,32 +942,44 @@ def agent_run(
     campaign: str = typer.Option("latest", "--campaign", "-c", help="Campaign ID from Web Dashboard (defaults to 'latest' active campaign)"),
     server: str = typer.Option("https://rizemetricstool.com", "--server", "-s", help="Dashboard server base URL (e.g. https://rizemetricstool.com or http://127.0.0.1:8501)"),
     email: str = typer.Option("", "--email", "-e", help="Override Email ID for all Login & Signup forms"),
-    password: str = typer.Option("", "--password", "-p", help="Override Password for all Login & Signup forms"),
+    password: str = typer.Option("", "--password", "-p", help="Override Password (prefer LP_AUTH_PASSWORD env var to avoid shell history exposure)"),
     headless: bool = typer.Option(False, "--headless", help="Run Chromium in headless mode (default opens visible Chrome)"),
     interactive: bool = typer.Option(False, "--interactive", help="Wait for terminal Enter on CAPTCHA/OTP gates (default is fully autonomous non-blocking queue)"),
     skip_gated: bool = typer.Option(False, "--skip-gated/--wait-gated", help="Auto-resume after manual CAPTCHA/OTP completion in Chrome (default: wait-gated; pass --skip-gated to skip after 12s)"),
     reset_unfinished: bool = typer.Option(False, "--reset-unfinished", help="Re-queue FAILED and NEEDS_USER_ACTION tasks back to PENDING before starting"),
     reset_all: bool = typer.Option(False, "--reset-all", help="Re-queue all non-LIVE_VERIFIED tasks (including previously SUBMITTED/SKIPPED) back to PENDING"),
     confirm_before_submit: bool = typer.Option(False, "--confirm-before-submit", help="Pause for user confirmation before clicking final Submit"),
-    imap_password: str = typer.Option("", "--imap-password", help="Optional Gmail/IMAP App Password for auto-reading OTPs & activation links (or set LP_IMAP_PASSWORD)"),
+    imap_password: str = typer.Option("", "--imap-password", help="Optional IMAP App Password (prefer LP_IMAP_PASSWORD env var)"),
     google_oauth: Optional[bool] = typer.Option(None, "--google-oauth/--no-google-oauth", help="Prefer 1-click Continue with Google when logged into Gmail in Chrome (default: auto-detect)"),
 ):
     """
     Launch the Fully Automated Visible-Chrome Agent to execute queued backlink submissions end-to-end.
     """
+    if (password and password != "-") or (imap_password and imap_password != "-"):
+        console.print("[yellow]Security warning: CLI secret flags may be visible in shell history and process listings (`ps`). Prefer LP_AUTH_PASSWORD / LP_IMAP_PASSWORD env vars or hidden prompts (`--password -`).[/yellow]")
+    resolved_pwd = ""
+    if password == "-":
+        resolved_pwd = typer.prompt("Account Password", hide_input=True)
+    else:
+        resolved_pwd = password or os.environ.get("LP_AUTH_PASSWORD", "").strip()
+    resolved_imap = ""
+    if imap_password == "-":
+        resolved_imap = typer.prompt("IMAP App Password", hide_input=True)
+    else:
+        resolved_imap = imap_password or os.environ.get("LP_IMAP_PASSWORD", "").strip()
     from app.agent.runner import run_local_browser_agent
     run_local_browser_agent(
         campaign_id=campaign,
         server_url=server,
         email=email,
-        password=password,
+        password=resolved_pwd,
         headless=headless,
         skip_gated=skip_gated,
         interactive=interactive,
         reset_unfinished=reset_unfinished,
         reset_all=reset_all,
         confirm_before_submit=confirm_before_submit,
-        imap_password=imap_password,
+        imap_password=resolved_imap,
         google_oauth=google_oauth,
     )
 
@@ -975,25 +988,35 @@ def agent_run(
 def agent_test_auth(
     url: str = typer.Option(..., "--url", "-u", help="Target website URL to test Login/Signup automation on"),
     email: str = typer.Option(..., "--email", "-e", help="Your Email ID for Login & Signup"),
-    password: str = typer.Option(..., "--password", "-p", help="Your Password for Login & Signup"),
+    password: str = typer.Option("", "--password", "-p", help="Password (prefer LP_AUTH_PASSWORD env var or interactive prompt)"),
     project_url: str = typer.Option("https://rizeworld.in/", "--project-url", help="Project website URL"),
     brand: str = typer.Option("RizeWorld", "--brand", help="Brand name"),
     headless: bool = typer.Option(False, "--headless", help="Run headless instead of visible Chrome"),
-    imap_password: str = typer.Option("", "--imap-password", help="Optional Gmail/IMAP App Password for automatic OTP / activation links"),
+    imap_password: str = typer.Option("", "--imap-password", help="Optional IMAP App Password (prefer LP_IMAP_PASSWORD env var)"),
     google_oauth: Optional[bool] = typer.Option(None, "--google-oauth/--no-google-oauth", help="Prefer 1-click Continue with Google when available"),
 ):
     """
     Test & run the Login / Signup automation directly on any single URL in visible Chrome.
     """
+    if (password and password != "-") or (imap_password and imap_password != "-"):
+        console.print("[yellow]Security warning: CLI secret flags may be visible in shell history and process listings (`ps`). Prefer LP_AUTH_PASSWORD / LP_IMAP_PASSWORD env vars or hidden prompts.[/yellow]")
+    resolved_pwd = "" if password == "-" else (password or os.environ.get("LP_AUTH_PASSWORD", "").strip())
+    if not resolved_pwd:
+        resolved_pwd = typer.prompt("Account Password", hide_input=True)
+    resolved_imap = ""
+    if imap_password == "-":
+        resolved_imap = typer.prompt("IMAP App Password", hide_input=True)
+    else:
+        resolved_imap = imap_password or os.environ.get("LP_IMAP_PASSWORD", "").strip()
     from app.agent.runner import run_test_auth_single_url
     run_test_auth_single_url(
         target_url=url,
         email=email,
-        password=password,
+        password=resolved_pwd,
         project_url=project_url,
         brand_name=brand,
         headless=headless,
-        imap_password=imap_password,
+        imap_password=resolved_imap,
         google_oauth=google_oauth,
     )
 
@@ -1002,22 +1025,27 @@ def agent_test_auth(
 def agent_save_cred(
     domain: str = typer.Option(..., "--domain", "-d", help="Website domain (e.g. writeupcafe.com)"),
     email: str = typer.Option(..., "--email", "-e", help="Account email for this domain"),
-    password: str = typer.Option(..., "--password", "-p", help="Verified working password for this domain"),
+    password: str = typer.Option("", "--password", "-p", help="Verified password (prefer LP_AUTH_PASSWORD env var or interactive prompt)"),
     auth_url: str = typer.Option("", "--auth-url", help="Optional exact login/signup URL"),
     profile_url: str = typer.Option("", "--profile-url", help="Optional exact profile/backlink settings URL"),
 ):
     """
-    Save verified per-site credentials & routes to the local Agent Playbook Vault.
+    Save verified per-site credentials & routes to the local Encrypted Agent Playbook Vault.
     """
+    if password and password != "-":
+        console.print("[yellow]Security warning: --password may be visible in shell history and process listings (`ps`). Prefer LP_AUTH_PASSWORD or interactive hidden prompt.[/yellow]")
+    resolved_pwd = "" if password == "-" else (password or os.environ.get("LP_AUTH_PASSWORD", "").strip())
+    if not resolved_pwd:
+        resolved_pwd = typer.prompt("Verified Password", hide_input=True)
     from app.agent.site_playbooks import record_site_playbook
     entry = record_site_playbook(
         domain,
         auth_url=auth_url or None,
         profile_or_submit_url=profile_url or None,
         verified_email=email,
-        verified_password=password,
+        verified_password=resolved_pwd,
     )
-    console.print(f"[green]✓ Saved playbook credentials for {entry.get('domain')} ({email})[/green]")
+    console.print(f"[green]✓ Saved encrypted playbook credentials for {entry.get('domain')} ({email})[/green]")
 
 
 @agent_app.command("status")

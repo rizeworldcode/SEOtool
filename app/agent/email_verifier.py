@@ -81,15 +81,19 @@ def extract_otp_and_verify_link_from_text(
     body_text: str,
     body_html: str = "",
     target_domain: str = "",
-) -> Dict[str, Optional[str]]:
+    sender: str = "",
+) -> Dict[str, Any]:
     """
     Extract either a 4-8 digit verification/OTP code or an account activation URL
-    belonging to `target_domain` from raw email subject + text/HTML.
+    belonging to `target_domain` from raw email subject + text/HTML, with sender/domain confidence.
     """
-    dom_root = str(target_domain or "").lower().removeprefix("www.").split(".")[0]
+    dom_clean = str(target_domain or "").lower().removeprefix("www.")
+    dom_root = dom_clean.split(".")[0] if dom_clean else ""
     clean_html = html_lib.unescape(body_html or "")
     stripped_html = re.sub(r"<[^>]+>", " ", clean_html)
     combined_text = re.sub(r"\s+", " ", f"{subject} {body_text} {stripped_html}").strip()
+    sender_low = str(sender or "").lower()
+    subj_low = str(subject or "").lower()
 
     # 1. Extract verification URL candidates (prefer target domain links containing auth/verify tokens)
     raw_urls: List[str] = []
@@ -138,7 +142,20 @@ def extract_otp_and_verify_link_from_text(
                     best_otp = cand
                     break
 
-    return {"otp_code": best_otp, "verify_url": best_url}
+    sender_match = bool(dom_clean and (dom_clean in sender_low or (len(dom_root) >= 4 and dom_root in sender_low)))
+    subj_match = bool(dom_clean and (dom_clean in subj_low or (len(dom_root) >= 4 and dom_root in subj_low)))
+    url_host = (urlsplit(best_url.lower()).hostname or "").removeprefix("www.") if best_url else ""
+    url_match = bool(dom_clean and url_host and (dom_clean in url_host or (len(dom_root) >= 4 and dom_root in url_host)))
+
+    domain_matched = (not dom_clean) or sender_match or subj_match or url_match
+    confidence = "high" if domain_matched and (best_otp or best_url) else "low"
+
+    return {
+        "otp_code": best_otp,
+        "verify_url": best_url,
+        "domain_matched": domain_matched,
+        "confidence": confidence,
+    }
 
 
 def _decode_mime_header(val: str) -> str:
@@ -161,11 +178,12 @@ def poll_inbox_for_verification(
     imap_host: str = "",
     imap_port: int = 993,
     lookback_seconds: int = 420,
-) -> Dict[str, Optional[str]]:
+    min_timestamp: float = 0.0,
+) -> Dict[str, Any]:
     """
     Inspect the latest inbox emails matching `target_domain` and return
-    `{"otp_code": ..., "verify_url": ..., "subject": ...}` if found.
-    Returns `{}` silently if IMAP credentials are unavailable or no match yet.
+    `{"otp_code": ..., "verify_url": ..., "subject": ..., "confidence": ...}` if found.
+    Returns `{}` silently if IMAP credentials are unavailable or no confident match yet.
     """
     user = (email_addr or os.environ.get("LP_IMAP_USER", "")).strip()
     pwd = (imap_password or os.environ.get("LP_IMAP_PASSWORD", "")).strip()
@@ -196,8 +214,12 @@ def poll_inbox_for_verification(
             if date_raw:
                 try:
                     dt = parsedate_to_datetime(date_raw)
-                    if dt and (now_ts - dt.timestamp()) > lookback_seconds:
-                        break
+                    if dt:
+                        msg_ts = dt.timestamp()
+                        if (now_ts - msg_ts) > lookback_seconds:
+                            break
+                        if min_timestamp and msg_ts < min_timestamp:
+                            continue
                 except Exception:
                     pass
 
@@ -238,8 +260,9 @@ def poll_inbox_for_verification(
                 body_text=body_text,
                 body_html=body_html,
                 target_domain=dom_clean,
+                sender=sender,
             )
-            if extracted.get("otp_code") or extracted.get("verify_url"):
+            if (extracted.get("otp_code") or extracted.get("verify_url")) and extracted.get("confidence") == "high":
                 return {**extracted, "subject": subj}
     except Exception:
         return {}

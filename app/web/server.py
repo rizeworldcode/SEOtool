@@ -21,20 +21,28 @@ from __future__ import annotations
 import ctypes
 import gc
 import gzip
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import sqlite3
 import threading
+import time
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Deque, Dict, List, Tuple
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlsplit
 
 from loguru import logger
+
+from app.config.settings import settings
+from app.monitoring.logger import redact_secrets
+from app.security.crypto import MasterKeyConfigurationError
 
 from app.agent.campaign_store import (
     claim_next_agent_task,
@@ -4782,6 +4790,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <button type="button" class="bulk-clear-btn" style="padding: 0.35rem 0.75rem; font-size: 0.76rem;" onclick="toggleAgentCampaignPanel()">Close</button>
           </div>
 
+          <div id="agentDashboardAuthBar" style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-top: 0.75rem; padding: 0.55rem 0.75rem; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px;">
+            <span id="agentAuthStatusLabel" style="font-size: 0.8rem; font-weight: 700; color: #475569;">&#x1F512; Unlock Dashboard Session</span>
+            <input type="password" id="agentDashboardPwdInput" placeholder="Dashboard password" style="flex: 1; min-width: 180px; max-width: 260px; padding: 0.4rem 0.7rem; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 0.82rem;" />
+            <button type="button" id="agentDashboardLoginBtn" class="bulk-clear-btn" style="padding: 0.4rem 0.8rem; font-size: 0.8rem; font-weight: 700;" onclick="dashboardLogin()">Unlock</button>
+            <button type="button" id="agentDashboardLogoutBtn" class="bulk-clear-btn" style="display: none; padding: 0.4rem 0.8rem; font-size: 0.8rem;" onclick="dashboardLogout()">Logout</button>
+          </div>
+
           <div style="display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; margin-top: 0.9rem;">
             <input type="text" id="agentProjectUrlInput" placeholder="https://your-project-website.com" style="flex: 1; min-width: 240px; padding: 0.58rem 0.85rem; border: 1.5px solid #94a3b8; border-radius: 10px; font-size: 0.88rem; font-weight: 600;" />
             <button type="button" id="agentAutofillBtn" class="bulk-detect-sub-btn" onclick="autofillAgentProjectKit()">
@@ -6658,6 +6673,71 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    function _updateDashboardAuthUi(isAuthed) {
+      const lbl = document.getElementById('agentAuthStatusLabel');
+      const pwdEl = document.getElementById('agentDashboardPwdInput');
+      const loginBtn = document.getElementById('agentDashboardLoginBtn');
+      const logoutBtn = document.getElementById('agentDashboardLogoutBtn');
+      if (lbl) lbl.textContent = isAuthed ? '🔓 Dashboard Session Active' : '🔒 Unlock Dashboard Session';
+      if (pwdEl) pwdEl.style.display = isAuthed ? 'none' : 'inline-block';
+      if (loginBtn) loginBtn.style.display = isAuthed ? 'none' : 'inline-block';
+      if (logoutBtn) logoutBtn.style.display = isAuthed ? 'inline-block' : 'none';
+    }
+
+    async function checkDashboardSession() {
+      try {
+        const resp = await fetch('/api/dashboard/session', { credentials: 'same-origin' });
+        const data = await safeParseJsonResponse(resp);
+        if (resp.ok && data.authenticated && data.csrf_token) {
+          window._lpCsrfToken = data.csrf_token;
+          _updateDashboardAuthUi(true);
+          return true;
+        }
+      } catch (_e) {}
+      window._lpCsrfToken = '';
+      _updateDashboardAuthUi(false);
+      return false;
+    }
+
+    async function dashboardLogin() {
+      const errBanner = document.getElementById('errorBanner');
+      if (errBanner) errBanner.style.display = 'none';
+      const pwdEl = document.getElementById('agentDashboardPwdInput');
+      const password = pwdEl ? pwdEl.value : '';
+      try {
+        const resp = await fetch('/api/dashboard/login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password })
+        });
+        const data = await safeParseJsonResponse(resp);
+        if (!resp.ok || !data.authenticated) {
+          throw new Error(data.error_message || `HTTP Error ${resp.status}`);
+        }
+        window._lpCsrfToken = data.csrf_token || '';
+        if (pwdEl) pwdEl.value = '';
+        _updateDashboardAuthUi(true);
+      } catch (err) {
+        if (errBanner) {
+          errBanner.textContent = `Dashboard Login Error: ${err.message}`;
+          errBanner.style.display = 'block';
+        }
+      }
+    }
+
+    async function dashboardLogout() {
+      try {
+        await fetch('/api/dashboard/logout', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'X-CSRF-Token': window._lpCsrfToken || '' }
+        });
+      } catch (_e) {}
+      window._lpCsrfToken = '';
+      _updateDashboardAuthUi(false);
+    }
+
     async function autofillAgentProjectKit() {
       const urlEl = document.getElementById('agentProjectUrlInput');
       const errBanner = document.getElementById('errorBanner');
@@ -6676,7 +6756,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       try {
         const resp = await fetch('/api/agent/autofill-project', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': window._lpCsrfToken || '' },
           body: JSON.stringify({ project_url: rawUrl, fetch_live: true })
         });
         const data = await safeParseJsonResponse(resp);
@@ -6761,7 +6842,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       try {
         const resp = await fetch('/api/agent/campaigns', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': window._lpCsrfToken || '' },
           body: JSON.stringify({
             project_url: projectUrl,
             overrides: overrides,
@@ -6799,7 +6881,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     async function refreshActiveAgentCampaign(silent) {
       if (!window._activeAgentCampaignId) return;
       try {
-        const resp = await fetch(`/api/agent/campaigns/${encodeURIComponent(window._activeAgentCampaignId)}`);
+        const resp = await fetch(`/api/agent/campaigns/${encodeURIComponent(window._activeAgentCampaignId)}`, {
+          credentials: 'same-origin'
+        });
         if (!resp.ok) return;
         const data = await safeParseJsonResponse(resp);
         if (data && data.campaign_id) {
@@ -6868,7 +6952,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       try {
         await fetch('/api/agent/update-task', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': window._lpCsrfToken || '' },
           body: JSON.stringify({
             campaign_id: window._activeAgentCampaignId,
             task_id: taskId,
@@ -7316,11 +7401,290 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 # UNIFIED REQUEST DISPATCHER & HTTP SERVER
 # ==============================================================================
 
+_RUNTIME_AGENT_TOKEN = secrets.token_urlsafe(32)
+_DASHBOARD_SESSION_SIGNING_KEY = secrets.token_bytes(32)
+_DASHBOARD_LOCK = threading.Lock()
+_DASHBOARD_SESSIONS: Dict[str, Dict[str, Any]] = {}
+_DASHBOARD_LOGIN_FAILS: Dict[str, List[float]] = {}
+_DASHBOARD_COOKIE_NAME = "lp_dash_session"
+
+
+def _get_agent_api_token() -> str:
+    env_tok = (
+        os.environ.get("LINKPILOT_AGENT_API_TOKEN")
+        or os.environ.get("LP_AGENT_API_TOKEN")
+        or getattr(settings, "LINKPILOT_AGENT_API_TOKEN", "")
+        or ""
+    ).strip()
+    return env_tok if env_tok else _RUNTIME_AGENT_TOKEN
+
+
+def _get_header_ci(headers: Optional[Dict[str, str]], name: str) -> str:
+    if not headers:
+        return ""
+    target = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target:
+            return str(v or "").strip()
+    return ""
+
+
+def _get_agent_admin_token() -> str:
+    return (
+        os.environ.get("LINKPILOT_AGENT_ADMIN_TOKEN")
+        or getattr(settings, "LINKPILOT_AGENT_ADMIN_TOKEN", "")
+        or ""
+    ).strip()
+
+
+def _is_agent_request_authorized(headers: Optional[Dict[str, str]]) -> bool:
+    expected = _get_agent_api_token()
+    if not expected:
+        return False
+    auth_hdr = _get_header_ci(headers, "Authorization")
+    if auth_hdr.lower().startswith("bearer "):
+        supplied = auth_hdr[7:].strip()
+        if supplied and hmac.compare_digest(supplied, expected):
+            return True
+    api_key_hdr = _get_header_ci(headers, "X-API-Key")
+    if api_key_hdr and hmac.compare_digest(api_key_hdr, expected):
+        return True
+    return False
+
+
+def _is_agent_admin_authorized(headers: Optional[Dict[str, str]]) -> bool:
+    """
+    Strictly validate separate server-side administrator credentials.
+    Ordinary worker tokens and request-body flags never grant admin privileges.
+    """
+    admin_tok = _get_agent_admin_token()
+    worker_tok = _get_agent_api_token()
+    if not admin_tok or (worker_tok and hmac.compare_digest(admin_tok, worker_tok)):
+        return False
+    supplied = _get_header_ci(headers, "X-Admin-Token")
+    if not supplied:
+        auth_hdr = _get_header_ci(headers, "Authorization")
+        if auth_hdr.lower().startswith("bearer "):
+            cand = auth_hdr[7:].strip()
+            if cand and hmac.compare_digest(cand, admin_tok):
+                return True
+        return False
+    return hmac.compare_digest(supplied, admin_tok)
+
+
+_PBKDF2_DEFAULT_ITERATIONS = 600_000
+
+
+def hash_dashboard_password(password: str, iterations: int = _PBKDF2_DEFAULT_ITERATIONS) -> str:
+    """Generate a salted PBKDF2-HMAC-SHA256 dashboard password hash (`pbkdf2_sha256$<iters>$<salt_hex>$<hash_hex>`)."""
+    if iterations < _PBKDF2_DEFAULT_ITERATIONS:
+        raise ValueError(f"PBKDF2 iterations must be >= {_PBKDF2_DEFAULT_ITERATIONS}")
+    salt = os.urandom(16)
+    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations).hex()
+    return f"pbkdf2_sha256${iterations}${salt.hex()}${derived}"
+
+
+def _is_production_env() -> bool:
+    env = (os.environ.get("LINKPILOT_ENV") or getattr(settings, "LINKPILOT_ENV", "development") or "development").strip().lower()
+    return env == "production"
+
+
+def _verify_dashboard_password(candidate: str) -> bool:
+    """
+    Verify dashboard password using PBKDF2-HMAC-SHA256 + constant-time comparison.
+    In production (`LINKPILOT_ENV=production`), direct plaintext `LINKPILOT_DASHBOARD_PASSWORD`
+    and weak PBKDF2 (< 600,000 iterations or < 16-byte salt) are strictly rejected.
+    """
+    cand = str(candidate or "")
+    if not cand:
+        return False
+
+    is_prod = _is_production_env()
+    stored_hash = (
+        os.environ.get("LINKPILOT_DASHBOARD_PASSWORD_HASH")
+        or getattr(settings, "LINKPILOT_DASHBOARD_PASSWORD_HASH", "")
+        or ""
+    ).strip()
+    if stored_hash.startswith("pbkdf2_sha256$"):
+        parts = stored_hash.split("$")
+        try:
+            if len(parts) == 4:
+                iters = int(parts[1])
+                salt = bytes.fromhex(parts[2])
+                expected_hex = parts[3]
+            elif len(parts) == 3:
+                iters = 100_000
+                salt = bytes.fromhex(parts[1])
+                expected_hex = parts[2]
+            else:
+                return False
+            if is_prod and (iters < _PBKDF2_DEFAULT_ITERATIONS or len(salt) < 16):
+                return False
+            if iters < 100_000 or len(salt) < 8 or not expected_hex:
+                return False
+            derived = hashlib.pbkdf2_hmac("sha256", cand.encode("utf-8"), salt, iters).hex()
+            return hmac.compare_digest(derived, expected_hex)
+        except Exception:
+            return False
+
+    if is_prod:
+        # Reject direct plaintext password configuration & fast SHA-256 in production
+        return False
+
+    configured_pwd = (
+        os.environ.get("LINKPILOT_DASHBOARD_PASSWORD")
+        or getattr(settings, "LINKPILOT_DASHBOARD_PASSWORD", "")
+        or ""
+    ).strip()
+    if not configured_pwd:
+        return False
+    cand_digest = hashlib.sha256(cand.encode("utf-8")).digest()
+    conf_digest = hashlib.sha256(configured_pwd.encode("utf-8")).digest()
+    return hmac.compare_digest(cand_digest, conf_digest)
+
+
+def _get_dashboard_session_ttl() -> int:
+    raw = os.environ.get("LINKPILOT_DASHBOARD_SESSION_TTL_SECONDS")
+    if raw and raw.strip().isdigit():
+        return max(60, int(raw.strip()))
+    return max(60, int(getattr(settings, "LINKPILOT_DASHBOARD_SESSION_TTL_SECONDS", 3600) or 3600))
+
+
+def _get_trusted_proxies() -> Set[str]:
+    raw = (os.environ.get("LINKPILOT_TRUSTED_PROXIES") or getattr(settings, "LINKPILOT_TRUSTED_PROXIES", "") or "").strip()
+    return {p.strip() for p in raw.split(",") if p.strip()}
+
+
+def _resolve_effective_client_ip(direct_peer_ip: str, headers: Optional[Dict[str, str]]) -> str:
+    peer = (direct_peer_ip or "127.0.0.1").strip()
+    if peer in _get_trusted_proxies():
+        xff = _get_header_ci(headers, "X-Forwarded-For")
+        if xff:
+            return xff.split(",")[0].strip() or peer
+    return peer
+
+
+def _is_production_cookie(headers: Optional[Dict[str, str]], direct_peer_ip: str = "127.0.0.1") -> bool:
+    if _is_production_env():
+        return True
+    if (direct_peer_ip or "").strip() in _get_trusted_proxies():
+        proto = _get_header_ci(headers, "X-Forwarded-Proto").lower()
+        if proto == "https":
+            return True
+    return False
+
+
+def _build_session_cookie_header(value: str, max_age: int, headers: Optional[Dict[str, str]], direct_peer_ip: str = "127.0.0.1") -> str:
+    parts = [
+        f"{_DASHBOARD_COOKIE_NAME}={value}",
+        "HttpOnly",
+        "SameSite=Strict",
+        "Path=/",
+        f"Max-Age={max_age}",
+    ]
+    if _is_production_cookie(headers, direct_peer_ip=direct_peer_ip):
+        parts.append("Secure")
+    return "; ".join(parts)
+
+
+def _sign_session_id(session_id: str) -> str:
+    sig = hmac.new(_DASHBOARD_SESSION_SIGNING_KEY, session_id.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{session_id}.{sig}"
+
+
+def _create_dashboard_session() -> Tuple[str, str, int]:
+    ttl = _get_dashboard_session_ttl()
+    sid = secrets.token_urlsafe(24)
+    csrf = secrets.token_urlsafe(24)
+    now = time.time()
+    with _DASHBOARD_LOCK:
+        _DASHBOARD_SESSIONS[sid] = {
+            "session_id": sid,
+            "csrf_token": csrf,
+            "created_at": now,
+            "expires_at": now + ttl,
+            "revoked": False,
+        }
+    return _sign_session_id(sid), csrf, ttl
+
+
+def _extract_cookie_value(headers: Optional[Dict[str, str]], cookie_name: str) -> str:
+    cookie_hdr = _get_header_ci(headers, "Cookie")
+    if not cookie_hdr:
+        return ""
+    for item in cookie_hdr.split(";"):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            if k.strip() == cookie_name:
+                return v.strip()
+    return ""
+
+
+def _validate_dashboard_session(headers: Optional[Dict[str, str]]) -> Optional[Dict[str, Any]]:
+    raw_tok = _extract_cookie_value(headers, _DASHBOARD_COOKIE_NAME)
+    if not raw_tok or "." not in raw_tok:
+        return None
+    sid, sig = raw_tok.rsplit(".", 1)
+    expected_sig = hmac.new(_DASHBOARD_SESSION_SIGNING_KEY, sid.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        return None
+    now = time.time()
+    with _DASHBOARD_LOCK:
+        sess = _DASHBOARD_SESSIONS.get(sid)
+        if not sess or sess.get("revoked") or now >= float(sess.get("expires_at") or 0):
+            return None
+        return dict(sess)
+
+
+def _revoke_dashboard_session(headers: Optional[Dict[str, str]]) -> None:
+    raw_tok = _extract_cookie_value(headers, _DASHBOARD_COOKIE_NAME)
+    if not raw_tok or "." not in raw_tok:
+        return
+    sid = raw_tok.rsplit(".", 1)[0]
+    with _DASHBOARD_LOCK:
+        if sid in _DASHBOARD_SESSIONS:
+            _DASHBOARD_SESSIONS[sid]["revoked"] = True
+            _DASHBOARD_SESSIONS.pop(sid, None)
+
+
+def _validate_csrf(headers: Optional[Dict[str, str]], session: Dict[str, Any]) -> bool:
+    supplied = _get_header_ci(headers, "X-CSRF-Token")
+    expected = str(session.get("csrf_token") or "")
+    return bool(supplied and expected and hmac.compare_digest(supplied, expected))
+
+
+def _is_login_rate_limited(client_ip: str) -> bool:
+    now = time.time()
+    key = client_ip or "unknown"
+    with _DASHBOARD_LOCK:
+        recent = [ts for ts in _DASHBOARD_LOGIN_FAILS.get(key, []) if (now - ts) < 60.0]
+        _DASHBOARD_LOGIN_FAILS[key] = recent
+        return len(recent) >= 5
+
+
+def _record_login_failure(client_ip: str) -> None:
+    now = time.time()
+    key = client_ip or "unknown"
+    with _DASHBOARD_LOCK:
+        recent = [ts for ts in _DASHBOARD_LOGIN_FAILS.get(key, []) if (now - ts) < 60.0]
+        recent.append(now)
+        _DASHBOARD_LOGIN_FAILS[key] = recent
+
+
+def _clear_login_failures(client_ip: str) -> None:
+    key = client_ip or "unknown"
+    with _DASHBOARD_LOCK:
+        _DASHBOARD_LOGIN_FAILS.pop(key, None)
+
+
 def handle_web_request(
     method: str,
     raw_path: str,
     raw_body: str = "",
     db_path: str = "./data/linkpilot.db",
+    headers: Optional[Dict[str, str]] = None,
+    response_headers: Optional[Dict[str, str]] = None,
+    client_ip: str = "127.0.0.1",
 ) -> Tuple[int, str, Any]:
     """
     Core HTTP route dispatcher for LinkPilot Web UI and REST API.
@@ -7439,7 +7803,26 @@ def handle_web_request(
                 "count": len(hist),
             }
 
+        if path == "/api/dashboard/session":
+            sess = _validate_dashboard_session(headers)
+            if not sess:
+                return int(HTTPStatus.UNAUTHORIZED), "application/json; charset=utf-8", {
+                    "authenticated": False,
+                }
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", {
+                "authenticated": True,
+                "csrf_token": sess["csrf_token"],
+            }
+
         if path.startswith("/api/agent/campaigns/"):
+            is_worker = _is_agent_request_authorized(headers)
+            is_admin = _is_agent_admin_authorized(headers)
+            dash_sess = _validate_dashboard_session(headers)
+            if not (is_worker or is_admin or dash_sess):
+                return int(HTTPStatus.UNAUTHORIZED), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Unauthorized: authentication required.",
+                }
             camp_id = path.split("/api/agent/campaigns/", 1)[1].strip("/")
             camp_doc = get_agent_campaign(camp_id, include_secrets=False)
             if camp_doc is None:
@@ -7605,6 +7988,87 @@ def handle_web_request(
             code = int(HTTPStatus.OK) if sub_payload.get("status") == "COMPLETED" else int(HTTPStatus.BAD_REQUEST)
             return code, "application/json; charset=utf-8", sub_payload
 
+        if path == "/api/dashboard/login":
+            effective_ip = _resolve_effective_client_ip(client_ip, headers)
+            if _is_login_rate_limited(effective_ip):
+                if response_headers is not None:
+                    response_headers["Retry-After"] = "60"
+                return int(HTTPStatus.TOO_MANY_REQUESTS), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Too many login attempts. Try again later.",
+                }
+            try:
+                body = json.loads(raw_body or "{}")
+            except json.JSONDecodeError:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Invalid JSON request body.",
+                }
+            pwd_cand = str(body.get("password") or "")
+            if not _verify_dashboard_password(pwd_cand):
+                _record_login_failure(effective_ip)
+                return int(HTTPStatus.UNAUTHORIZED), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Invalid credentials.",
+                }
+            _clear_login_failures(effective_ip)
+            # Prevent session fixation: revoke any prior session cookie before issuing a new one
+            _revoke_dashboard_session(headers)
+            cookie_val, csrf_tok, ttl = _create_dashboard_session()
+            if response_headers is not None:
+                response_headers["Set-Cookie"] = _build_session_cookie_header(cookie_val, ttl, headers, direct_peer_ip=client_ip)
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", {
+                "status": "OK",
+                "authenticated": True,
+                "csrf_token": csrf_tok,
+                "expires_in": ttl,
+            }
+
+        if path == "/api/dashboard/logout":
+            sess = _validate_dashboard_session(headers)
+            if sess and not _validate_csrf(headers, sess):
+                return int(HTTPStatus.FORBIDDEN), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Forbidden: invalid or missing CSRF token.",
+                }
+            _revoke_dashboard_session(headers)
+            if response_headers is not None:
+                response_headers["Set-Cookie"] = _build_session_cookie_header("", 0, headers, direct_peer_ip=client_ip)
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", {
+                "status": "OK",
+                "authenticated": False,
+            }
+
+        if path.startswith("/api/agent/"):
+            is_worker = _is_agent_request_authorized(headers)
+            is_admin = _is_agent_admin_authorized(headers)
+            dash_sess = _validate_dashboard_session(headers)
+
+            if not (is_worker or is_admin or dash_sess):
+                return int(HTTPStatus.UNAUTHORIZED), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Unauthorized: valid credentials required.",
+                }
+
+            # Enforce CSRF on all state-changing dashboard-session requests
+            if dash_sess and not (is_worker or is_admin) and not _validate_csrf(headers, dash_sess):
+                return int(HTTPStatus.FORBIDDEN), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Forbidden: invalid or missing CSRF token.",
+                }
+
+            # Explicit endpoint permission matrix:
+            if path == "/api/agent/next-task" and not is_worker:
+                return int(HTTPStatus.FORBIDDEN), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Forbidden: worker authentication required for task claiming.",
+                }
+            if path == "/api/agent/reset-tasks" and not (is_worker or is_admin):
+                return int(HTTPStatus.FORBIDDEN), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Forbidden: worker or admin authentication required.",
+                }
+
         if path == "/api/agent/autofill-project":
             try:
                 body = json.loads(raw_body or "{}")
@@ -7622,6 +8086,8 @@ def handle_web_request(
             fetch_live = bool(body.get("fetch_live", True))
             try:
                 kit = build_project_kit(proj_url, fetch_live=fetch_live, overrides=body.get("overrides"))
+                if kit.get("signup_password"):
+                    kit["signup_password"] = "********"
                 return int(HTTPStatus.OK), "application/json; charset=utf-8", {
                     "status": "COMPLETED",
                     "project_kit": kit,
@@ -7652,6 +8118,11 @@ def handle_web_request(
                 kit = build_project_kit(proj_url, fetch_live=fetch_live, overrides=body.get("overrides"))
                 camp_payload = create_agent_campaign(project_kit=kit, target_items=targets)
                 return int(HTTPStatus.OK), "application/json; charset=utf-8", camp_payload
+            except MasterKeyConfigurationError as exc:
+                return int(HTTPStatus.INTERNAL_SERVER_ERROR), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": str(exc),
+                }
             except Exception as exc:
                 return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
                     "status": "FAILED",
@@ -7667,8 +8138,19 @@ def handle_web_request(
                     "error_message": "Invalid JSON request body.",
                 }
             camp_id = str(body.get("campaign_id") or "").strip()
-            worker_id = str(body.get("worker_id") or "local-chrome").strip()
-            claim_res = claim_next_agent_task(camp_id, worker_id=worker_id)
+            worker_id = str(body.get("worker_id") or _get_header_ci(headers, "X-Worker-Id") or "").strip()
+            if not camp_id or not worker_id:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Both campaign_id and worker_id are required.",
+                }
+            try:
+                claim_res = claim_next_agent_task(camp_id, worker_id=worker_id)
+            except MasterKeyConfigurationError as exc:
+                return int(HTTPStatus.INTERNAL_SERVER_ERROR), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": str(exc),
+                }
             code = int(HTTPStatus.NOT_FOUND) if claim_res.get("status") == "NOT_FOUND" else int(HTTPStatus.OK)
             return code, "application/json; charset=utf-8", claim_res
 
@@ -7683,14 +8165,35 @@ def handle_web_request(
             camp_id = str(body.get("campaign_id") or "").strip()
             task_id = str(body.get("task_id") or "").strip()
             new_st = str(body.get("status") or "PENDING").strip()
-            updated = update_agent_task(
-                campaign_id=camp_id,
-                task_id=task_id,
-                status=new_st,
-                submitted_backlink_url=str(body.get("submitted_backlink_url") or ""),
-                notes=str(body.get("notes") or ""),
-                log_line=str(body.get("log_line") or ""),
-            )
+            worker_id = str(body.get("worker_id") or _get_header_ci(headers, "X-Worker-Id") or "").strip() or None
+            is_worker = _is_agent_request_authorized(headers)
+            is_admin = _is_agent_admin_authorized(headers)
+            if not is_worker and not is_admin and worker_id:
+                return int(HTTPStatus.FORBIDDEN), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Forbidden: dashboard session cannot impersonate a worker.",
+                }
+            if bool(body.get("admin_override")) and not is_admin:
+                return int(HTTPStatus.FORBIDDEN), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Forbidden: administrator authorization required for admin_override.",
+                }
+            try:
+                updated = update_agent_task(
+                    campaign_id=camp_id,
+                    task_id=task_id,
+                    status=new_st,
+                    submitted_backlink_url=str(body.get("submitted_backlink_url") or ""),
+                    notes=str(body.get("notes") or ""),
+                    log_line=str(body.get("log_line") or ""),
+                    worker_id=worker_id,
+                    allow_admin_override=is_admin,
+                )
+            except PermissionError as exc:
+                return int(HTTPStatus.FORBIDDEN), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": str(exc),
+                }
             if updated is None:
                 return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", {
                     "status": "FAILED",
@@ -7734,15 +8237,19 @@ class LinkPilotWebHandler(BaseHTTPRequestHandler):
     db_path: str = "./data/linkpilot.db"
 
     def log_message(self, format: str, *args: Any) -> None:
-        """Route HTTP access logs through loguru at debug level."""
-        logger.debug(f"WebUI [{self.client_address[0]}] {format % args}")
+        """Route HTTP access logs through loguru at debug level with secret redaction."""
+        logger.debug(f"WebUI [{self.client_address[0]}] {redact_secrets(format % args)}")
 
     def _dispatch(self, method: str, raw_body: str = "") -> None:
+        resp_hdrs: Dict[str, str] = {}
         status_code, content_type, payload = handle_web_request(
             method=method,
             raw_path=self.path,
             raw_body=raw_body,
             db_path=self.db_path,
+            headers=dict(self.headers),
+            response_headers=resp_hdrs,
+            client_ip=self.client_address[0] if self.client_address else "127.0.0.1",
         )
         if isinstance(payload, bytes):
             body_bytes = payload
@@ -7770,6 +8277,8 @@ class LinkPilotWebHandler(BaseHTTPRequestHandler):
                 self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body_bytes)))
             self.send_header("Cache-Control", "no-store")
+            for hk, hv in resp_hdrs.items():
+                self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(body_bytes)
         except (BrokenPipeError, ConnectionResetError):
@@ -7808,12 +8317,84 @@ def create_web_server(
         raise
 
 
+def validate_startup_configuration(strict_production: Optional[bool] = None) -> Dict[str, Any]:
+    """
+    Validate startup security configuration (master key, API token, dashboard password hash,
+    trusted proxies, and environment mode). Fails closed with clear messages without exposing secrets.
+    """
+    from app.security.crypto import validate_master_key
+
+    env = (os.environ.get("LINKPILOT_ENV") or getattr(settings, "LINKPILOT_ENV", "development") or "development").strip().lower()
+    if env not in ("development", "test", "production"):
+        raise ValueError(f"Invalid LINKPILOT_ENV '{env}'. Expected 'development', 'test', or 'production'.")
+
+    is_prod = (env == "production") if strict_production is None else bool(strict_production)
+    warnings: List[str] = []
+
+    validate_master_key()
+
+    if is_prod:
+        for wk_var in ("WEB_CONCURRENCY", "WORKERS", "UVICORN_WORKERS", "GUNICORN_WORKERS"):
+            raw_wk = (os.environ.get(wk_var) or "").strip()
+            if raw_wk:
+                try:
+                    wk_count = int(raw_wk)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid {wk_var} value '{raw_wk}'; single-process (1) is required.") from exc
+                if wk_count > 1:
+                    raise ValueError(
+                        f"Unsupported multi-process configuration ({wk_var}={wk_count}) in production: "
+                        "in-memory _DASHBOARD_SESSIONS requires a single-process deployment."
+                    )
+
+        api_tok = (
+            os.environ.get("LINKPILOT_AGENT_API_TOKEN")
+            or getattr(settings, "LINKPILOT_AGENT_API_TOKEN", "")
+            or ""
+        ).strip()
+        if not api_tok or len(api_tok) < 16 or api_tok.lower().startswith(("change-this", "mock-")):
+            raise ValueError("Invalid or missing LINKPILOT_AGENT_API_TOKEN for production (must be >= 16 characters).")
+
+        admin_tok = _get_agent_admin_token()
+        if admin_tok:
+            if len(admin_tok) < 16 or admin_tok.lower().startswith(("change-this", "mock-")):
+                raise ValueError("Invalid LINKPILOT_AGENT_ADMIN_TOKEN for production (must be >= 16 characters).")
+            if hmac.compare_digest(admin_tok, api_tok):
+                raise ValueError("LINKPILOT_AGENT_ADMIN_TOKEN must be distinct from LINKPILOT_AGENT_API_TOKEN.")
+
+        dash_hash = (
+            os.environ.get("LINKPILOT_DASHBOARD_PASSWORD_HASH")
+            or getattr(settings, "LINKPILOT_DASHBOARD_PASSWORD_HASH", "")
+            or ""
+        ).strip()
+        if not dash_hash.startswith("pbkdf2_sha256$"):
+            raise ValueError("Missing or invalid LINKPILOT_DASHBOARD_PASSWORD_HASH for production (expected pbkdf2_sha256$<iters>$<salt_hex>$<hash_hex>).")
+        parts = dash_hash.split("$")
+        if len(parts) != 4:
+            raise ValueError("Invalid LINKPILOT_DASHBOARD_PASSWORD_HASH format (expected 4 $-separated fields).")
+        try:
+            iters = int(parts[1])
+            salt = bytes.fromhex(parts[2])
+            hash_bytes = bytes.fromhex(parts[3])
+        except Exception as exc:
+            raise ValueError("Invalid hex/integer encoding in LINKPILOT_DASHBOARD_PASSWORD_HASH.") from exc
+        if iters < _PBKDF2_DEFAULT_ITERATIONS or len(salt) < 16 or len(hash_bytes) < 32:
+            raise ValueError(f"Weak LINKPILOT_DASHBOARD_PASSWORD_HASH (requires >= {_PBKDF2_DEFAULT_ITERATIONS} iterations and >= 16-byte salt).")
+
+        if not _get_trusted_proxies():
+            raise ValueError("LINKPILOT_TRUSTED_PROXIES must be configured in production for HTTPS reverse-proxy verification.")
+
+    return {"status": "OK", "env": env, "strict_production": is_prod, "warnings": warnings}
+
+
 def run_web_server(
     host: str = "127.0.0.1",
     port: int = 8501,
     db_path: str = "./data/linkpilot.db",
 ) -> None:
     """Start the LinkPilot Interactive Web UI server and block until interrupted."""
+    if _is_production_env():
+        validate_startup_configuration(strict_production=True)
     server = create_web_server(host=host, port=port, db_path=db_path)
     addr = server.server_address
     actual_host = str(addr[0]) if isinstance(addr, tuple) and len(addr) >= 1 else host

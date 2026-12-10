@@ -15,10 +15,44 @@ class Settings(BaseSettings):
         extra="ignore"
     )
 
-    # Master encryption key (AES-256-GCM)
+    # Master encryption key (AES-256-GCM) — must be configured via environment / .env
     LINKPILOT_MASTER_KEY: str = Field(
-        default="mock-master-key-must-be-changed-in-prod-32bytes!",
-        description="Master key for credential encryption"
+        default="",
+        description="Master key for credential encryption (required; no insecure default)"
+    )
+
+    # Agent REST API authentication token (optional env override; server generates ephemeral token if unset)
+    LINKPILOT_AGENT_API_TOKEN: str = Field(
+        default="",
+        description="Bearer/API token protecting /api/agent/* endpoints"
+    )
+
+    # Separate administrator token for privileged task overrides (never shares worker token)
+    LINKPILOT_AGENT_ADMIN_TOKEN: str = Field(
+        default="",
+        description="Separate admin token required for overriding worker task ownership"
+    )
+
+    # Dedicated dashboard authentication (never shares worker/admin tokens)
+    LINKPILOT_DASHBOARD_PASSWORD: str = Field(
+        default="",
+        description="Dedicated password for Web Dashboard login"
+    )
+    LINKPILOT_DASHBOARD_PASSWORD_HASH: str = Field(
+        default="",
+        description="Optional PBKDF2-SHA256 hash (pbkdf2_sha256$salt_hex$hash_hex) for dashboard login"
+    )
+    LINKPILOT_DASHBOARD_SESSION_TTL_SECONDS: int = Field(
+        default=3600,
+        description="Dashboard session lifetime in seconds"
+    )
+    LINKPILOT_ENV: str = Field(
+        default="development",
+        description="Runtime environment (development or production)"
+    )
+    LINKPILOT_TRUSTED_PROXIES: str = Field(
+        default="",
+        description="Comma-separated list of trusted reverse-proxy IPs allowed to supply X-Forwarded-* headers"
     )
 
     # Database

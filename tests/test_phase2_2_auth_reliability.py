@@ -1,0 +1,395 @@
+"""
+Phase 2.2 Automated QA & Local Fixture Test Suite.
+Covers all 20 required authentication/signup/error/gate HTML fixtures,
+email verification freshness/confidence, Google OAuth consent safety,
+playbook safety, and local Playwright DOM integration (zero external sites).
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict
+
+import pytest
+from bs4 import BeautifulSoup
+
+from app.agent.dom_planner import (
+    classify_auth_screen,
+    classify_login_error,
+    detect_human_verification_gate,
+    is_logged_in_screen,
+    plan_form_actions,
+    verify_login_outcome,
+)
+from app.agent.email_verifier import extract_otp_and_verify_link_from_text
+from app.agent.site_playbooks import get_site_playbook, record_site_playbook
+
+
+def _snap_from_html(html: str, url: str = "https://local.test/") -> Dict[str, Any]:
+    """Deterministic HTML-to-DOM-snapshot helper mirroring DOM_EXTRACTION_JS for offline fixture tests."""
+    soup = BeautifulSoup(html, "lxml")
+    forms = soup.find_all("form")
+
+    def form_idx_of(el) -> Any:
+        parent_form = el.find_parent("form")
+        return forms.index(parent_form) if parent_form in forms else None
+
+    fields = []
+    for idx, el in enumerate(soup.select("input, textarea, select, [role='checkbox'], [role='radio'], [role='combobox']")):
+        tag = el.name.lower()
+        role = (el.get("role") or "").lower()
+        ftype = (el.get("type") or ("checkbox" if role == "checkbox" else ("radio" if role == "radio" else ("textarea" if tag == "textarea" else "text")))).lower()
+        sel = f"#{el['id']}" if el.get("id") else f"[data-fix='{idx}']"
+        lbl_txt = ""
+        if el.get("id"):
+            lbl = soup.find("label", attrs={"for": el["id"]})
+            if lbl:
+                lbl_txt = lbl.get_text(" ", strip=True)
+        if not lbl_txt:
+            pl = el.find_parent("label")
+            if pl:
+                lbl_txt = pl.get_text(" ", strip=True)
+        opts = []
+        if tag == "select":
+            opts = [{"value": o.get("value", o.get_text(strip=True)), "text": o.get_text(strip=True)} for o in el.find_all("option")]
+        elif role == "combobox":
+            lb_id = el.get("aria-controls") or el.get("aria-owns")
+            if lb_id:
+                lb = soup.find(id=lb_id)
+                if lb:
+                    opts = [{"value": o.get("data-value", o.get_text(strip=True)), "text": o.get_text(strip=True)} for o in lb.select("[role='option']")]
+        fields.append({
+            "selector": sel,
+            "form_idx": form_idx_of(el),
+            "tag": tag,
+            "role": role,
+            "type": ftype,
+            "name": el.get("name") or "",
+            "id": el.get("id") or "",
+            "placeholder": el.get("placeholder") or "",
+            "aria_label": el.get("aria-label") or "",
+            "autocomplete": el.get("autocomplete") or "",
+            "required": el.has_attr("required") or el.get("aria-required") == "true",
+            "label": lbl_txt,
+            "current_value": el.get("value") or "",
+            "maxlength": int(el.get("maxlength") or 0) if str(el.get("maxlength") or "").isdigit() else 0,
+            "options": opts,
+        })
+
+    buttons = []
+    for idx, b in enumerate(soup.select("button, input[type='submit'], [role='button']")):
+        txt = (b.get_text(" ", strip=True) or b.get("value") or "").strip()
+        if txt:
+            buttons.append({
+                "selector": f"#{b['id']}" if b.get("id") else f"[data-btn='{idx}']",
+                "form_idx": form_idx_of(b),
+                "type": (b.get("type") or "button").lower(),
+                "text": txt,
+            })
+
+    links = []
+    for idx, a in enumerate(soup.select("a[href]")):
+        links.append({
+            "selector": f"#{a['id']}" if a.get("id") else f"[data-lnk='{idx}']",
+            "href": a.get("href") or "",
+            "text": a.get_text(" ", strip=True),
+        })
+
+    val_errs = [
+        e.get_text(" ", strip=True)
+        for e in soup.select("[role='alert'], [aria-live], .error, .error-message, .alert-danger, .toast")
+        if e.get_text(" ", strip=True)
+    ]
+
+    h1 = soup.find("h1")
+    title = soup.title.get_text(strip=True) if soup.title else ""
+    body_txt = soup.body.get_text(" ", strip=True) if soup.body else soup.get_text(" ", strip=True)
+    has_otp = any(
+        "one-time-code" in (f.get("autocomplete") or "") or "otp" in (f.get("name") or "").lower()
+        for f in fields
+    )
+    return {
+        "page_title": title,
+        "h1": h1.get_text(" ", strip=True) if h1 else "",
+        "visible_captcha_reason": "Google reCAPTCHA checkbox visible" if soup.select(".g-recaptcha") else "",
+        "captcha_solved": False,
+        "has_otp_inputs": has_otp,
+        "otp_filled_len": 0,
+        "visible_text_sample": body_txt,
+        "validation_errors": val_errs,
+        "fields": fields,
+        "buttons": buttons,
+        "links": links,
+    }
+
+
+BASE_KIT: Dict[str, Any] = {
+    "project_url": "https://examplebrand.com/",
+    "domain_name": "examplebrand.com",
+    "brand_name": "ExampleBrand",
+    "username": "examplebrand",
+    "contact_email": "owner@examplebrand.com",
+    "signup_password": "ValidUserPass!2026",
+    "category": "Technology & SaaS",
+    "anchor_keywords": ["SaaS", "Automation"],
+    "authorize_terms_consent": True,
+}
+
+
+def test_20_local_html_fixtures_classification_and_planning():
+    # 1. Normal login page
+    f1 = _snap_from_html("""
+    <html><head><title>Log In</title></head><body><h1>Sign In</h1>
+    <form><input id="em" type="email" autocomplete="email"><input id="pw" type="password" autocomplete="current-password">
+    <button id="go" type="submit">Log In</button></form></body></html>""", "https://site.test/login")
+    assert classify_auth_screen(f1, "https://site.test/login") == "LOGIN"
+    p1 = plan_form_actions(f1, BASE_KIT, "Profile Creation", page_url="https://site.test/login")
+    assert p1["mode"] == "FILL_AND_SUBMIT" and p1["submit_selector"] == "#go"
+
+    # 2. Wrong password (must NEVER trigger signup)
+    f2 = _snap_from_html("""
+    <html><head><title>Log In</title></head><body><h1>Log In</h1>
+    <div role="alert">Invalid email or password. Please try again.</div>
+    <form><input id="em" type="email"><input id="pw" type="password"><button id="go" type="submit">Log In</button></form>
+    </body></html>""", "https://site.test/login")
+    assert classify_login_error(" ".join(f2["validation_errors"])) == "WRONG_PASSWORD"
+
+    # 3. Invalid email (must NEVER trigger signup)
+    assert classify_login_error("Please enter a valid email address.") == "INVALID_EMAIL"
+
+    # 4. Locked account
+    assert classify_login_error("Your account is locked due to too many failed login attempts.") == "ACCOUNT_LOCKED"
+
+    # 5. Login page with "My Account" / "Settings" navigation text (must NOT be LOGGED_IN)
+    f5 = _snap_from_html("""
+    <html><head><title>Welcome</title></head><body>
+    <nav><a href="/account">My Account</a><a href="/settings">Settings</a><a href="/login">Log In</a></nav>
+    <h1>Portal</h1></body></html>""", "https://site.test/")
+    assert classify_auth_screen(f5, "https://site.test/") != "LOGGED_IN"
+    assert is_logged_in_screen(f5, "https://site.test/") is False
+
+    # 6. Genuine logged-in account page (multi-signal)
+    f6 = _snap_from_html("""
+    <html><head><title>Dashboard</title></head><body>
+    <nav><a id="ed" href="/account/profile">Edit Profile</a><button id="lo">Log Out</button></nav>
+    <h1>Welcome back</h1></body></html>""", "https://site.test/dashboard")
+    assert classify_auth_screen(f6, "https://site.test/dashboard") == "LOGGED_IN"
+    assert verify_login_outcome("https://site.test/login", "https://site.test/dashboard", f1, f6)["outcome"] == "AUTHENTICATED"
+
+    # 7. Standard signup page
+    f7 = _snap_from_html("""
+    <html><head><title>Create Account</title></head><body><h1>Sign Up</h1>
+    <form><input id="em" type="email" autocomplete="email"><input id="pw1" type="password" autocomplete="new-password">
+    <input id="pw2" type="password" name="confirm_password">
+    <input id="tc" type="checkbox" name="terms" required><label for="tc">I agree to terms</label>
+    <button id="su" type="submit">Create Account</button></form></body></html>""", "https://site.test/register")
+    assert classify_auth_screen(f7, "https://site.test/register") == "SIGNUP"
+    assert plan_form_actions(f7, BASE_KIT, "Profile Creation", page_url="https://site.test/register")["mode"] == "FILL_AND_SUBMIT"
+
+    # 8. Signup without <form> wrapper
+    f8 = _snap_from_html("""
+    <html><head><title>Register</title></head><body><h1>Register</h1>
+    <input id="search" type="search" name="q" placeholder="Search">
+    <input id="em" type="email" autocomplete="email">
+    <input id="pw" type="password" autocomplete="new-password">
+    <button id="su" type="button">Create Account</button></body></html>""", "https://site.test/signup")
+    p8 = plan_form_actions(f8, BASE_KIT, "Profile Creation", page_url="https://site.test/signup")
+    assert p8["mode"] == "FILL_AND_SUBMIT"
+    assert {x["selector"] for x in p8["fills"]} == {"#em", "#pw"}
+
+    # 9. Dynamic multi-step signup (step 1 email -> step 2 password)
+    f9_step1 = _snap_from_html("""
+    <html><head><title>Sign Up</title></head><body><h1>Step 1</h1>
+    <form><input id="em" type="email"><button id="next" type="submit">Continue</button></form></body></html>""", "https://site.test/signup")
+    assert classify_auth_screen(f9_step1, "https://site.test/signup") == "AUTH_EMAIL_STEP"
+
+    # 10. Optional fields must NEVER be filled with synthetic defaults
+    f10 = _snap_from_html("""
+    <html><head><title>Sign Up</title></head><body><h1>Register</h1>
+    <form><input id="em" type="email" required><input id="pw" type="password" autocomplete="new-password" required>
+    <input id="dob" type="date" name="birthday"><input id="ph" type="tel" name="phone">
+    <input id="addr" type="text" name="street_address"><input id="age" type="number" name="age">
+    <button id="su" type="submit">Sign Up</button></form></body></html>""", "https://site.test/register")
+    p10 = plan_form_actions(f10, BASE_KIT, "Profile Creation", page_url="https://site.test/register")
+    filled_ids = {x["selector"] for x in p10["fills"]}
+    assert filled_ids == {"#em", "#pw"}
+
+    # 11. Radio and dropdown/combobox forms
+    f11 = _snap_from_html("""
+    <html><head><title>Sign Up</title></head><body><h1>Register</h1>
+    <form><input id="em" type="email" required><input id="pw" type="password" autocomplete="new-password" required>
+    <input id="r_biz" type="radio" name="acct_type" value="business"><label for="r_biz">Business</label>
+    <input id="r_per" type="radio" name="acct_type" value="personal"><label for="r_per">Personal</label>
+    <div id="cb_cat" role="combobox" aria-controls="lb_cat" aria-label="Category"></div>
+    <div id="lb_cat" role="listbox"><div role="option" data-value="tech">Technology & SaaS</div></div>
+    <button id="su" type="submit">Sign Up</button></form></body></html>""", "https://site.test/register")
+    p11 = plan_form_actions(f11, BASE_KIT, "Profile Creation", page_url="https://site.test/register")
+    p11_map = {x["selector"]: x["action"] for x in p11["fills"]}
+    assert p11_map["#r_biz"] == "check"
+    assert p11_map["#cb_cat"] == "select_combobox"
+
+    # 12. Email verification page (even with Resend email input)
+    f12 = _snap_from_html("""
+    <html><head><title>Verify Your Email</title></head><body>
+    <h1>Check your inbox</h1><p>We sent a verification link to your email.</p>
+    <form><input id="resend_em" type="email"><button type="submit">Resend</button></form></body></html>""", "https://site.test/verify-pending")
+    assert classify_auth_screen(f12, "https://site.test/verify-pending") == "EMAIL_VERIFICATION"
+
+    # 13. OTP page
+    f13 = _snap_from_html("""
+    <html><head><title>Two-Factor Authentication</title></head><body>
+    <h1>Enter verification code</h1>
+    <form><input id="otp" type="text" autocomplete="one-time-code" name="otp"><button type="submit">Verify</button></form>
+    </body></html>""", "https://site.test/otp")
+    assert classify_auth_screen(f13, "https://site.test/otp") == "MFA_OTP"
+
+    # 14. Password reset page (must NOT be mistaken for LOGIN)
+    f14 = _snap_from_html("""
+    <html><head><title>Forgot Password</title></head><body><h1>Reset your password</h1>
+    <form><input id="em" type="email"><button type="submit">Send Reset Link</button></form></body></html>""", "https://site.test/forgot-password")
+    assert classify_auth_screen(f14, "https://site.test/forgot-password") == "PASSWORD_RESET"
+    assert plan_form_actions(f14, BASE_KIT, "Profile Creation", page_url="https://site.test/forgot-password")["mode"] == "STOP_AUTH_STATE"
+
+    # 15. HTTP 403 response
+    f15 = _snap_from_html("<html><head><title>403 Forbidden</title></head><body><h1>Access Denied</h1></body></html>", "https://site.test/login")
+    assert classify_auth_screen(f15, "https://site.test/login", http_status=403) == "ACCESS_DENIED"
+    assert classify_login_error("", http_status=403) == "ACCESS_DENIED"
+
+    # 16. HTTP 429 response
+    f16 = _snap_from_html("<html><head><title>429 Too Many Requests</title></head><body><p>Rate limit exceeded. Try again later.</p></body></html>", "https://site.test/login")
+    assert classify_auth_screen(f16, "https://site.test/login", http_status=429) == "RATE_LIMITED"
+    assert classify_login_error("", http_status=429) == "RATE_LIMITED"
+
+    # 17. CAPTCHA page
+    f17 = _snap_from_html("""
+    <html><head><title>Register</title></head><body>
+    <form><div class="g-recaptcha"></div><button type="submit">Submit</button></form></body></html>""", "https://site.test/register")
+    g17 = detect_human_verification_gate("", "https://site.test/register", "Register", dom_snapshot=f17)
+    assert g17["gated"] is True and g17["gate_type"] == "CAPTCHA"
+
+    # 18. Passkey/MFA page
+    f18 = _snap_from_html("""
+    <html><head><title>Sign In</title></head><body><h1>Sign in with a passkey</h1>
+    <button id="pk">Use your passkey</button></body></html>""", "https://site.test/login")
+    assert classify_auth_screen(f18, "https://site.test/login") == "UNSUPPORTED_AUTH"
+    g18 = detect_human_verification_gate("", "https://site.test/login", "Sign In", dom_snapshot=f18)
+    assert g18["gated"] is True and g18["gate_type"] == "MFA_OR_PASSKEY"
+
+    # 19. AJAX signup success (no URL change, visible success banner + logged-in nav)
+    f19 = _snap_from_html("""
+    <html><head><title>Welcome</title></head><body>
+    <div role="alert">Account created successfully!</div>
+    <nav><a href="/dashboard">Dashboard</a><button id="lo">Log Out</button></nav></body></html>""", "https://site.test/register")
+    assert verify_login_outcome("https://site.test/register", "https://site.test/register", f7, f19)["outcome"] == "AUTHENTICATED"
+
+    # 20. False success page (password field disappears, but NO logout/authenticated signals)
+    f20 = _snap_from_html("""
+    <html><head><title>Home</title></head><body><p>Welcome to our site</p>
+    <a href="/login">Log In</a></body></html>""", "https://site.test/")
+    assert verify_login_outcome("https://site.test/login", "https://site.test/", f1, f20)["outcome"] == "UNCERTAIN"
+
+
+def test_consent_oauth_and_email_verification_safety(tmp_path, monkeypatch):
+    monkeypatch.setenv("LINKPILOT_MASTER_KEY", "phase22-safety-key-32-bytes-ok!")
+
+    # 1. Terms checkbox must NOT be auto-checked without explicit authorize_terms_consent
+    signup_dom = _snap_from_html("""
+    <html><head><title>Register</title></head><body>
+    <form><input id="em" type="email"><input id="pw" type="password" autocomplete="new-password">
+    <input id="tc" type="checkbox" name="terms" required><label for="tc">Agree to Terms</label>
+    <button id="su" type="submit">Create Account</button></form></body></html>""", "https://site.test/register")
+    no_consent_kit = {**BASE_KIT, "authorize_terms_consent": False}
+    plan = plan_form_actions(signup_dom, no_consent_kit, "Profile Creation", page_url="https://site.test/register")
+    assert plan["mode"] == "NEEDS_USER_CONSENT"
+
+    # 2. Google OAuth must NOT auto-click when permit_google_oauth is False or prefer_google_oauth is False
+    oauth_dom = _snap_from_html("""
+    <html><head><title>Sign In</title></head><body>
+    <button id="goog" type="button">Continue with Google</button></body></html>""", "https://site.test/login")
+    p_no_oauth = plan_form_actions(oauth_dom, BASE_KIT, "Profile Creation", page_url="https://site.test/login", prefer_google_oauth=False)
+    assert p_no_oauth["auth_screen"] != "GOOGLE_OAUTH"
+
+    gate_no_consent = detect_human_verification_gate(
+        "", "https://accounts.google.com/o/oauth2/v2/auth", "Google",
+        dom_snapshot={"fields": [], "buttons": [{"text": "user@gmail.com"}], "links": []},
+        allow_oauth_consent=False,
+    )
+    assert gate_no_consent["gated"] is True and gate_no_consent["gate_type"] == "SSO_LOGIN_WALL"
+
+    # 3. Email verification confidence: unrelated domain email must be low confidence
+    unmatched = extract_otp_and_verify_link_from_text(
+        subject="Your newsletter code",
+        body_text="Your verification code is 593021.",
+        target_domain="targetplatform.com",
+        sender="news@unrelatedpromo.com",
+    )
+    assert unmatched["confidence"] == "low"
+
+    matched = extract_otp_and_verify_link_from_text(
+        subject="Verify your TargetPlatform account",
+        body_text="Your verification code is 593021.",
+        target_domain="targetplatform.com",
+        sender="noreply@targetplatform.com",
+    )
+    assert matched["confidence"] == "high" and matched["otp_code"] == "593021"
+
+    # 4. Playbook safety: no plaintext password stored
+    pb_file = str(tmp_path / "playbooks.json")
+    record_site_playbook("site.test", verified_email="u@site.test", verified_password="RealUserPwd!1", playbook_path=pb_file)
+    assert "RealUserPwd!1" not in (tmp_path / "playbooks.json").read_text(encoding="utf-8")
+    assert get_site_playbook("site.test", playbook_path=pb_file)["vault_secret_ref"].startswith("vault:pb:site.test:")
+
+
+def test_local_playwright_dom_extraction_integration():
+    """Verify DOM_EXTRACTION_JS + classify_auth_screen against a real local HTTP server in Chromium."""
+    pw_mod = pytest.importorskip("playwright.sync_api")
+    from app.agent.runner import DOM_EXTRACTION_JS
+
+    html_page = """
+    <html><head><title>Local Auth Test</title></head><body>
+    <h1>Sign In</h1>
+    <div role="alert">Invalid email or password</div>
+    <form>
+      <input id="em" type="email" autocomplete="email">
+      <input id="pw" type="password" autocomplete="current-password">
+      <button id="go" type="submit">Log In</button>
+    </form>
+    </body></html>
+    """
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = html_page.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with pw_mod.sync_playwright() as pw:
+            try:
+                browser = pw.chromium.launch(headless=True)
+            except Exception as exc:
+                pytest.skip(f"Chromium binary unavailable in sandbox: {exc}")
+            try:
+                page = browser.new_page()
+                page.goto(f"http://127.0.0.1:{port}/login", wait_until="domcontentloaded")
+                snap = page.evaluate(DOM_EXTRACTION_JS)
+                assert classify_auth_screen(snap, page.url) == "LOGIN"
+                assert "Invalid email or password" in snap["validation_errors"]
+                assert classify_login_error(" ".join(snap["validation_errors"])) == "WRONG_PASSWORD"
+            finally:
+                browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()

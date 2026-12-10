@@ -108,8 +108,67 @@ LOGIN_TO_SIGNUP_ERROR_MARKERS: tuple[str, ...] = (
     "doesn't exist",
     "not registered",
     "couldn't find your",
+)
+
+WRONG_PASSWORD_MARKERS: tuple[str, ...] = (
     "invalid email or password",
     "incorrect email or password",
+    "wrong password",
+    "incorrect password",
+    "invalid password",
+    "invalid credentials",
+    "authentication failed",
+)
+
+INVALID_EMAIL_MARKERS: tuple[str, ...] = (
+    "invalid email",
+    "enter a valid email",
+    "valid email address",
+    "malformed email",
+)
+
+ACCOUNT_LOCKED_MARKERS: tuple[str, ...] = (
+    "account locked",
+    "account is locked",
+    "account has been locked",
+    "too many failed login",
+    "temporarily locked",
+    "account suspended",
+    "account disabled",
+)
+
+RATE_LIMIT_MARKERS: tuple[str, ...] = (
+    "too many requests",
+    "rate limit",
+    "rate-limit",
+    "429",
+    "try again later",
+    "slow down",
+)
+
+ACCESS_DENIED_MARKERS: tuple[str, ...] = (
+    "403 forbidden",
+    "access denied",
+    "you do not have permission",
+    "not authorized to access",
+    "blocked by security",
+)
+
+PASSWORD_RESET_MARKERS: tuple[str, ...] = (
+    "reset your password",
+    "forgot your password",
+    "forgot password",
+    "send reset link",
+    "password recovery",
+    "recover your account",
+)
+
+PASSKEY_UNSUPPORTED_MARKERS: tuple[str, ...] = (
+    "sign in with a passkey",
+    "use your passkey",
+    "insert your security key",
+    "touch your security key",
+    "webauthn",
 )
 
 OAUTH_SKIP_TOKENS: tuple[str, ...] = (
@@ -317,20 +376,31 @@ def detect_human_verification_gate(
     page_url: str = "",
     page_title: str = "",
     dom_snapshot: Optional[Dict[str, Any]] = None,
+    allow_oauth_consent: bool = False,
 ) -> Dict[str, Any]:
-    """Detect active CAPTCHAs, Cloudflare interstitials, external SSO walls, and OTP prompts."""
+    """Detect active CAPTCHAs, Cloudflare interstitials, external SSO walls, passkeys, and OTP prompts."""
     url_low = (page_url or "").lower()
     host_low = (urlsplit(url_low).hostname or "").lower()
-    if any(sso in url_low or sso == host_low for sso in EXTERNAL_SSO_LOGIN_HOSTS):
-        # If Chrome already has a Google account chooser / OAuth consent button ready (no password input),
-        # let plan_form_actions auto-click it instead of blocking on SSO wall!
-        if "accounts.google.com" in host_low and dom_snapshot is not None:
+    is_sso_host = False
+    for sso in EXTERNAL_SSO_LOGIN_HOSTS:
+        if "/" in sso:
+            sso_host, sso_path = sso.split("/", 1)
+            if (host_low == sso_host or host_low.endswith("." + sso_host)) and f"/{sso_path}" in urlsplit(url_low).path.lower():
+                is_sso_host = True
+                break
+        elif host_low == sso or host_low.endswith("." + sso):
+            is_sso_host = True
+            break
+
+    if is_sso_host:
+        # Only allow auto-clicking Google account chooser/consent when explicitly permitted for this site
+        if allow_oauth_consent and "accounts.google.com" in host_low and dom_snapshot is not None:
             snap_fields = dom_snapshot.get("fields") or []
             snap_btns = (dom_snapshot.get("buttons") or []) + (dom_snapshot.get("links") or [])
             has_pwd_input = any(str(f.get("type") or "").lower() == "password" for f in snap_fields)
             has_account_or_consent = any(
                 "@" in str(b.get("text") or "")
-                or str(b.get("text") or "").strip().lower() in ("continue", "allow", "confirm")
+                or str(b.get("text") or "").strip().lower() in ("continue", "allow", "confirm", "next")
                 for b in snap_btns
             )
             if has_account_or_consent and not has_pwd_input:
@@ -338,7 +408,7 @@ def detect_human_verification_gate(
         return {
             "gated": True,
             "gate_type": "SSO_LOGIN_WALL",
-            "reason": f"External SSO login required ({host_low or url_low[:40]})",
+            "reason": f"External SSO login/consent required ({host_low or url_low[:40]})",
         }
     if any(ch in url_low for ch in ("/.stile/challenge", "/challenge/verify", "cf-chl-bypass", "/cdn-cgi/challenge")):
         return {
@@ -373,6 +443,13 @@ def detect_human_verification_gate(
                     "reason": f"Verification code / email confirmation required ('{otp_tok}')",
                 }
         err_joined = " ".join(str(e).lower() for e in (dom_snapshot.get("validation_errors") or []))
+        for pk_tok in PASSKEY_UNSUPPORTED_MARKERS:
+            if pk_tok in vis_text:
+                return {
+                    "gated": True,
+                    "gate_type": "MFA_OR_PASSKEY",
+                    "reason": f"Passkey / WebAuthn authentication requires user action ('{pk_tok}')",
+                }
         for cap_tok in CAPTCHA_TEXT_MARKERS:
             if (cap_tok in vis_text or cap_tok in err_joined) and not captcha_solved:
                 return {
@@ -410,10 +487,16 @@ def _field_descriptor(field: Dict[str, Any]) -> str:
     return " ".join(parts).lower()
 
 
-def classify_auth_screen(dom_snapshot: Dict[str, Any], page_url: str = "") -> str:
+def classify_auth_screen(dom_snapshot: Dict[str, Any], page_url: str = "", http_status: int = 200) -> str:
     """
     Accurately classify whether the current page is:
-      - `LOGGED_IN`: Authenticated dashboard/settings without auth password fields
+      - `RATE_LIMITED`: HTTP 429 or rate-limit interstitial
+      - `ACCESS_DENIED`: HTTP 403 or access-denied block page
+      - `MFA_OTP`: OTP / 2FA verification prompt
+      - `UNSUPPORTED_AUTH`: Passkey / WebAuthn / unsupported flow
+      - `EMAIL_VERIFICATION`: Check-your-inbox / resend verification screen
+      - `PASSWORD_RESET`: Forgot / reset password screen
+      - `LOGGED_IN`: Authenticated dashboard/settings with multi-signal evidence
       - `LOGIN`: Login / Sign-in form
       - `SIGNUP`: Registration / Create Account form
       - `AUTH_EMAIL_STEP`: Email-first multi-step auth screen
@@ -427,6 +510,17 @@ def classify_auth_screen(dom_snapshot: Dict[str, Any], page_url: str = "") -> st
     title_low = str(dom_snapshot.get("page_title") or "").lower()
     h1_low = str(dom_snapshot.get("h1") or "").lower()
     vis_low = str(dom_snapshot.get("visible_text_sample") or "").lower()
+    head_vis = f"{title_low} {h1_low} {vis_low[:700]}"
+
+    if http_status == 429 or (
+        any(tok in head_vis for tok in RATE_LIMIT_MARKERS) and not any(str(f.get("type") or "").lower() == "password" for f in fields)
+    ):
+        return "RATE_LIMITED"
+
+    if http_status == 403 or any(tok in f"{title_low} {h1_low}" for tok in ACCESS_DENIED_MARKERS) or (
+        any(tok in vis_low[:500] for tok in ACCESS_DENIED_MARKERS) and not fields
+    ):
+        return "ACCESS_DENIED"
 
     pwd_fields = [
         f for f in fields
@@ -447,18 +541,47 @@ def classify_auth_screen(dom_snapshot: Dict[str, Any], page_url: str = "") -> st
         or any(k in _field_descriptor(f) for k in ("website", "homepage", "site_url", "web_url"))
     ]
 
-    nav_blob = " ".join(str(b.get("text") or "").lower() for b in buttons) + " " + " ".join(
-        str(l.get("text") or "").lower() for l in links
+    if dom_snapshot.get("has_otp_inputs") or any(tok in vis_low[:1200] for tok in OTP_TEXT_MARKERS):
+        return "MFA_OTP"
+
+    if not pwd_fields and any(tok in vis_low[:1200] for tok in PASSKEY_UNSUPPORTED_MARKERS):
+        return "UNSUPPORTED_AUTH"
+
+    if not pwd_fields and any(tok in vis_low[:1200] for tok in EMAIL_VERIFICATION_SENT_MARKERS):
+        return "EMAIL_VERIFICATION"
+
+    is_reset_url = any(k in url_low for k in ("/forgot-password", "/reset-password", "/password/reset", "/forgot_password", "/recover"))
+    if is_reset_url or (any(tok in f"{title_low} {h1_low}" for tok in PASSWORD_RESET_MARKERS) and len(pwd_fields) <= 1):
+        return "PASSWORD_RESET"
+
+    btn_texts = [str(b.get("text") or "").lower().strip() for b in buttons]
+    lnk_texts = [str(l.get("text") or "").lower().strip() for l in links]
+    nav_items = btn_texts + lnk_texts
+    has_logout_signal = any(tok in item for item in nav_items for tok in ("log out", "logout", "sign out", "signout"))
+    has_auth_path = any(p in url_low for p in ("/dashboard", "/account", "/profile", "/settings", "/wp-admin", "/my-account"))
+    has_strong_profile_nav = any(
+        tok in item
+        for item in nav_items
+        for tok in ("edit profile", "account details", "account settings", "profile settings", "publish an ad", "post free ad")
     )
-    if not pwd_fields and any(tok in nav_blob for tok in LOGGED_IN_NAV_MARKERS):
+    has_unauth_login_cta = any(item in ("log in", "login", "sign in", "signin") for item in nav_items)
+
+    if not pwd_fields and (
+        has_logout_signal
+        or (has_auth_path and has_strong_profile_nav and not has_unauth_login_cta)
+    ):
         return "LOGGED_IN"
 
     if url_fields and not pwd_fields:
         return "SUBMISSION_FORM"
 
     head_blob = f"{url_low} {title_low} {h1_low}"
-    is_explicit_login_url = any(k in url_low for k in ("/login", "/signin", "/sign-in", "login.php", "signin.php"))
-    is_explicit_signup_url = any(k in url_low for k in ("/register", "/signup", "/sign-up", "create-account", "registration", "register.php"))
+    is_explicit_login_url = any(
+        k in url_low for k in ("/login", "/signin", "/sign-in", "login.php", "signin.php", "#login", "#signin", "#sign-in")
+    )
+    is_explicit_signup_url = any(
+        k in url_low for k in ("/register", "/signup", "/sign-up", "create-account", "registration", "register.php", "#register", "#signup", "#sign-up")
+    )
 
     # Scope submit-button signup/login inspection to the active <form> containing pwd_fields[0]
     # so navbar "Register" / "Sign up" buttons don't hijack dedicated `/login` forms.
@@ -477,7 +600,7 @@ def classify_auth_screen(dom_snapshot: Dict[str, Any], page_url: str = "") -> st
         )
     )
     has_login_cues = (
-        len(pwd_fields) == 1
+        len(pwd_fields) >= 1
         and (
             any(f for f in fields if "current-password" in str(f.get("autocomplete") or "").lower())
             or is_explicit_login_url
@@ -487,8 +610,8 @@ def classify_auth_screen(dom_snapshot: Dict[str, Any], page_url: str = "") -> st
         )
     )
 
-    if len(pwd_fields) == 1 and is_explicit_login_url and not is_explicit_signup_url and not any(
-        f for f in fields if "new-password" in str(f.get("autocomplete") or "").lower()
+    if pwd_fields and is_explicit_login_url and not is_explicit_signup_url and (
+        len(pwd_fields) == 1 or "#" in url_low or any(f for f in fields if "current-password" in str(f.get("autocomplete") or "").lower())
     ):
         return "LOGIN"
     if has_login_cues and not has_signup_cues:
@@ -504,6 +627,9 @@ def classify_auth_screen(dom_snapshot: Dict[str, Any], page_url: str = "") -> st
         if str(f.get("type") or "").lower() not in ("hidden", "submit", "button", "search")
     ]
     if email_fields and not url_fields:
+        # Logged-in account settings pages (/web/account, /settings, /profile) with 3+ profile fields are NOT multi-step auth!
+        if not is_auth_route and (len(non_search_fields) >= 3 or any(k in url_low for k in ("/account", "/settings", "/profile"))):
+            return "SUBMISSION_FORM"
         if len(non_search_fields) == 1 and not is_auth_route:
             em_desc = _field_descriptor(email_fields[0])
             em_fi = email_fields[0].get("form_idx")
@@ -531,6 +657,87 @@ def classify_auth_screen(dom_snapshot: Dict[str, Any], page_url: str = "") -> st
 
 def is_logged_in_screen(dom_snapshot: Dict[str, Any], page_url: str = "") -> bool:
     return classify_auth_screen(dom_snapshot, page_url=page_url) == "LOGGED_IN"
+
+
+def classify_login_error(err_blob: str, http_status: int = 200) -> str:
+    """
+    Classify login error feedback without conflating wrong password / invalid email /
+    locked account / rate limit with missing-account signup triggers.
+    Returns one of:
+      RATE_LIMITED, ACCESS_DENIED, ACCOUNT_LOCKED, WRONG_PASSWORD,
+      INVALID_EMAIL, ACCOUNT_NOT_FOUND, UNKNOWN_ERROR
+    """
+    low = (err_blob or "").lower()
+    if http_status == 429 or any(tok in low for tok in RATE_LIMIT_MARKERS):
+        return "RATE_LIMITED"
+    if http_status == 403 or any(tok in low for tok in ACCESS_DENIED_MARKERS):
+        return "ACCESS_DENIED"
+    if any(tok in low for tok in ACCOUNT_LOCKED_MARKERS):
+        return "ACCOUNT_LOCKED"
+    if any(tok in low for tok in WRONG_PASSWORD_MARKERS):
+        return "WRONG_PASSWORD"
+    if any(tok in low for tok in INVALID_EMAIL_MARKERS):
+        return "INVALID_EMAIL"
+    if any(tok in low for tok in LOGIN_TO_SIGNUP_ERROR_MARKERS):
+        return "ACCOUNT_NOT_FOUND"
+    return "UNKNOWN_ERROR"
+
+
+def verify_login_outcome(
+    before_url: str,
+    after_url: str,
+    before_snap: Dict[str, Any],
+    after_snap: Dict[str, Any],
+    http_status: int = 200,
+) -> Dict[str, Any]:
+    """
+    Multi-signal login outcome verification.
+    Never declares AUTHENTICATED solely because a password field disappeared or
+    hidden/script text matched; returns AUTHENTICATED, FAILED, or UNCERTAIN.
+    """
+    after_vis = str(after_snap.get("visible_text_sample") or "").lower()
+    after_errs = [str(e) for e in (after_snap.get("validation_errors") or []) if str(e).strip()]
+    err_blob = (" ".join(after_errs) + " " + after_vis[:1200]).lower()
+    err_kind = classify_login_error(err_blob, http_status=http_status)
+
+    if err_kind in ("RATE_LIMITED", "ACCESS_DENIED", "ACCOUNT_LOCKED", "WRONG_PASSWORD", "INVALID_EMAIL", "ACCOUNT_NOT_FOUND"):
+        return {"outcome": "FAILED", "reason": err_kind, "signals": []}
+
+    after_screen = classify_auth_screen(after_snap, page_url=after_url, http_status=http_status)
+    if after_screen in ("RATE_LIMITED", "ACCESS_DENIED"):
+        return {"outcome": "FAILED", "reason": after_screen, "signals": []}
+    if after_screen in ("MFA_OTP", "EMAIL_VERIFICATION", "PASSWORD_RESET"):
+        return {"outcome": "UNCERTAIN", "reason": f"Intermediate screen: {after_screen}", "signals": [after_screen]}
+
+    signals: List[str] = []
+    if after_url.split("#")[0].rstrip("/") != before_url.split("#")[0].rstrip("/"):
+        signals.append("url_transition")
+
+    after_fields = after_snap.get("fields") or []
+    had_pwd = any(str(f.get("type") or "").lower() == "password" for f in (before_snap.get("fields") or []))
+    has_pwd_now = any(str(f.get("type") or "").lower() == "password" for f in after_fields)
+    if had_pwd and not has_pwd_now and after_screen != "LOGIN":
+        signals.append("login_form_disappeared")
+
+    if after_screen == "LOGGED_IN":
+        signals.append("logged_in_nav")
+
+    buttons = after_snap.get("buttons") or []
+    links = after_snap.get("links") or []
+    nav_items = [str(x.get("text") or "").lower().strip() for x in (buttons + links)]
+    if any(tok in item for item in nav_items for tok in ("log out", "logout", "sign out", "signout")):
+        signals.append("logout_control_visible")
+
+    if "logged_in_nav" in signals and ("logout_control_visible" in signals or "url_transition" in signals or "login_form_disappeared" in signals):
+        return {"outcome": "AUTHENTICATED", "reason": "Multi-signal auth verified", "signals": signals}
+
+    if len(signals) >= 2 and "logout_control_visible" in signals:
+        return {"outcome": "AUTHENTICATED", "reason": "Multi-signal auth verified", "signals": signals}
+
+    if after_errs or has_pwd_now:
+        return {"outcome": "FAILED", "reason": after_errs[0] if after_errs else "Login form still present", "signals": signals}
+
+    return {"outcome": "UNCERTAIN", "reason": "Insufficient independent auth evidence", "signals": signals}
 
 
 def detect_platform_family(dom_snapshot: Dict[str, Any], page_url: str = "") -> str:
@@ -601,43 +808,40 @@ def generate_contextual_response(
     )[:450]
 
 
-def _resolve_dob_or_age_field(field: Dict[str, Any], desc: str, dob_group_seq: int) -> Optional[Dict[str, str]]:
+def _resolve_dob_or_age_field(
+    field: Dict[str, Any],
+    desc: str,
+    dob_group_seq: int,
+    project_kit: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, str]]:
+    """Fill DOB/age ONLY when explicitly provided in project_kit — never invent synthetic dates or ages."""
+    kit = project_kit or {}
     ftype = str(field.get("type") or "text").lower()
     placeholder = str(field.get("placeholder") or "").lower().strip()
     name_id = (str(field.get("name") or "") + " " + str(field.get("id") or "") + " " + str(field.get("aria_label") or "")).lower()
 
+    dob_val = str(kit.get("birth_date") or kit.get("dob") or "").strip()
+    age_val = str(kit.get("age") or "").strip()
+
     if ftype == "date":
-        return {"action": "fill_date", "value": "1995-05-15", "purpose": "birth_date"}
+        return {"action": "fill_date", "value": dob_val, "purpose": "birth_date"} if dob_val else None
 
     is_dob_related = any(k in desc for k in ("birth", "dob", "bday", "birthday", "date of birth"))
-    is_explicit_year = any(k in name_id or k in placeholder for k in ("year", "yyyy", "birth_year", "dob_year"))
-    is_explicit_month = any(k in name_id or k in placeholder for k in ("month", "mm", "birth_month", "dob_month")) and "dd/mm" not in placeholder and "mm/dd" not in placeholder
-    is_explicit_day = any(k in name_id or k in placeholder for k in ("day", "dd", "birth_day", "dob_day")) and "dd/mm" not in placeholder and "mm/dd" not in placeholder
-
-    if is_explicit_year:
-        return {"action": "fill", "value": "1995", "purpose": "birth_year"}
-    if is_explicit_month:
-        return {"action": "fill", "value": "05", "purpose": "birth_month"}
-    if is_explicit_day:
-        return {"action": "fill", "value": "15", "purpose": "birth_day"}
-
-    if is_dob_related:
-        if "dd/mm/yyyy" in placeholder or "dd-mm-yyyy" in placeholder:
-            return {"action": "fill", "value": "15/05/1995", "purpose": "birth_date"}
-        if "yyyy-mm-dd" in placeholder or "yyyy/mm/dd" in placeholder:
-            return {"action": "fill", "value": "1995-05-15", "purpose": "birth_date"}
-        if "mm/dd/yyyy" in placeholder or "mm-dd-yyyy" in placeholder:
-            return {"action": "fill", "value": "05/15/1995", "purpose": "birth_date"}
+    if is_dob_related and dob_val:
+        # Support YYYY-MM-DD splitting across 3-box DOB inputs when user explicitly provided birth_date
+        parts = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", dob_val)
         max_len = int(field.get("maxlength") or 0)
-        if max_len == 4:
-            return {"action": "fill", "value": "1995", "purpose": "birth_year"}
-        if max_len in (1, 2) or ftype == "number":
-            val = "05" if dob_group_seq == 0 else ("15" if dob_group_seq == 1 else "1995")
-            return {"action": "fill", "value": val, "purpose": f"dob_part_{dob_group_seq + 1}"}
-        return {"action": "fill", "value": "05/15/1995", "purpose": "birth_date"}
+        if parts:
+            yyyy, mm, dd = parts.group(1), parts.group(2), parts.group(3)
+            if max_len == 4:
+                return {"action": "fill", "value": yyyy, "purpose": "birth_year"}
+            if max_len in (1, 2) or ftype == "number":
+                val = mm if dob_group_seq == 0 else (dd if dob_group_seq == 1 else yyyy)
+                return {"action": "fill", "value": val, "purpose": f"dob_part_{dob_group_seq + 1}"}
+        return {"action": "fill", "value": dob_val, "purpose": "birth_date"}
 
-    if re.search(r"\b(?:age|your_age|user_age)\b", name_id) or any(tok in desc.split() for tok in ("age", "your_age", "user_age")):
-        return {"action": "fill", "value": "29", "purpose": "age"}
+    if (re.search(r"\b(?:age|your_age|user_age)\b", name_id) or any(tok in desc.split() for tok in ("age", "your_age", "user_age"))) and age_val:
+        return {"action": "fill", "value": age_val, "purpose": "age"}
 
     return None
 
@@ -857,10 +1061,11 @@ def plan_form_actions(
     page_url: str = "",
     force_auth_switch: str = "",
     prefer_google_oauth: bool = False,
+    http_status: int = 200,
 ) -> Dict[str, Any]:
     """
     Form-scoped planner prioritizing accurate Login & Signup using user's provided
-    Email & Password (or Google OAuth when enabled), then profile/bio/backlink submission.
+    Email & Password (or explicitly permitted Google OAuth), then profile/bio/backlink submission.
     """
     clicked_sigs = clicked_signatures or set()
     fields: List[Dict[str, Any]] = dom_snapshot.get("fields") or []
@@ -870,9 +1075,10 @@ def plan_form_actions(
     page_h1 = str(dom_snapshot.get("h1") or "")
     url_low = (page_url or "").lower()
     email = str(project_kit.get("contact_email") or "").strip()
+    google_oauth_permitted = bool(prefer_google_oauth and project_kit.get("permit_google_oauth", True))
 
-    # Auto-handle Google OAuth Account Chooser & Consent screens on accounts.google.com
-    if "accounts.google.com" in url_low and not any(str(f.get("type") or "").lower() == "password" for f in fields):
+    # Auto-handle Google OAuth Account Chooser & Consent screens ONLY when explicitly permitted for this site
+    if google_oauth_permitted and "accounts.google.com" in url_low and not any(str(f.get("type") or "").lower() == "password" for f in fields):
         em_low = email.lower()
         for el_kind, elems in (("button", buttons), ("link", links)):
             for el in elems:
@@ -905,8 +1111,8 @@ def plan_form_actions(
                     "nav_href": "",
                 }
 
-    # If user is logged into Google in Chrome & site offers "Continue with Google", prefer it for fast verified auth!
-    if prefer_google_oauth and not already_registered and not any("google" in s.lower() for s in clicked_sigs):
+    # Only prefer Google OAuth when explicitly enabled and permitted for this site
+    if google_oauth_permitted and not already_registered and not any("google" in s.lower() for s in clicked_sigs):
         g_cta = _pick_google_oauth_cta(buttons, links, clicked_sigs, allow_oauth=True)
         if g_cta:
             return {
@@ -942,38 +1148,77 @@ def plan_form_actions(
                 "nav_href": signup_cta["href"],
             }
 
-    auth_screen = classify_auth_screen(dom_snapshot, page_url=page_url)
+    auth_screen = classify_auth_screen(dom_snapshot, page_url=page_url, http_status=http_status)
+    if auth_screen in ("RATE_LIMITED", "ACCESS_DENIED", "PASSWORD_RESET", "EMAIL_VERIFICATION", "MFA_OTP", "UNSUPPORTED_AUTH"):
+        return {
+            "mode": "STOP_AUTH_STATE",
+            "auth_screen": auth_screen,
+            "fills": [],
+            "submit_selector": None,
+            "reason": f"Detected {auth_screen}; pausing automated form actions.",
+        }
 
-    brand = str(project_kit.get("brand_name") or "Brand")
-    first_name = brand.split()[0][:24] if brand.split() else "Alex"
-    last_name = (brand.split()[1][:24] if len(brand.split()) > 1 else "Digital")
-    proj_url = str(project_kit.get("project_url") or "")
+    brand = str(project_kit.get("brand_name") or "").strip()
+    first_name = str(project_kit.get("first_name") or "").strip()
+    last_name = str(project_kit.get("last_name") or "").strip()
+    proj_url = str(project_kit.get("project_url") or "").strip()
     email = str(project_kit.get("contact_email") or "").strip()
-    base_username = str(project_kit.get("username") or "brandhq").replace("_", "").lower()[:15]
-    username = f"{base_username}{24 + username_attempt}" if username_attempt > 0 else base_username
-    # Strictly prefer exact password supplied by user!
+    base_username = str(project_kit.get("username") or "").replace("_", "").lower()[:15]
+    username = f"{base_username}{24 + username_attempt}" if (base_username and username_attempt > 0) else base_username
+    # Strictly prefer exact password supplied by user; never fabricate a fallback password!
     user_pwd = str(project_kit.get("signup_password") or "").strip()
-    password = user_pwd if (user_pwd and user_pwd != "********") else "Rw#94kLm28@xPq"
-    short_bio = str(project_kit.get("short_bio") or "")
-    long_desc = str(project_kit.get("long_description") or short_bio)
-    category = str(project_kit.get("category") or "Business")
+    password = user_pwd if (user_pwd and user_pwd != "********") else ""
+    short_bio = str(project_kit.get("short_bio") or "").strip()
+    long_desc = str(project_kit.get("long_description") or short_bio).strip()
+    category = str(project_kit.get("category") or "").strip()
     keywords = list(project_kit.get("anchor_keywords") or [])
-    phone = str(project_kit.get("phone") or "")
-    address = str(project_kit.get("address") or "Main Street")
-    city = str(project_kit.get("city") or "")
-    country = str(project_kit.get("country") or "India")
+    phone = str(project_kit.get("phone") or "").strip()
+    address = str(project_kit.get("address") or "").strip()
+    city = str(project_kit.get("city") or "").strip()
+    country = str(project_kit.get("country") or "").strip()
 
-    # Determine dominant active form_idx (prefer the form containing password/email/url inputs)
+    # Determine dominant active form_idx matching `auth_screen` (so dual Signup+Login forms pick the right tab!)
     active_form_idx: Optional[int] = None
+    form_candidates: Dict[int, List[Dict[str, Any]]] = {}
     for f in fields:
         fi = f.get("form_idx")
         if fi is None:
             continue
-        desc = _field_descriptor(f)
-        ftype = str(f.get("type") or "").lower()
-        if ftype in ("password", "email", "url") or any(k in desc for k in ("email", "password", "website", "username")):
-            active_form_idx = int(fi)
-            break
+        form_candidates.setdefault(int(fi), []).append(f)
+
+    if form_candidates:
+        best_score = -999
+        for fi, f_list in form_candidates.items():
+            f_btns = " ".join(str(b.get("text") or "").lower() for b in buttons if b.get("form_idx") == fi)
+            pw_cnt = sum(1 for x in f_list if str(x.get("type") or "").lower() == "password" or "password" in _field_descriptor(x))
+            em_cnt = sum(1 for x in f_list if str(x.get("type") or "").lower() == "email" or "email" in _field_descriptor(x))
+            url_cnt = sum(1 for x in f_list if str(x.get("type") or "").lower() == "url" or "website" in _field_descriptor(x))
+            sc = 0
+            if pw_cnt or em_cnt or url_cnt:
+                sc += 5
+            if auth_screen == "LOGIN":
+                if pw_cnt == 1:
+                    sc += 10
+                elif pw_cnt >= 2:
+                    sc -= 10
+                if any(k in f_btns for k in ("log in", "login", "sign in", "signin")):
+                    sc += 8
+                if any(k in f_btns for k in ("sign up", "register", "create account")):
+                    sc -= 8
+            elif auth_screen == "SIGNUP":
+                if pw_cnt >= 2 or any("new-password" in str(x.get("autocomplete") or "").lower() for x in f_list):
+                    sc += 10
+                elif pw_cnt == 1:
+                    sc += 4
+                if any(k in f_btns for k in ("sign up", "register", "create account")):
+                    sc += 8
+                if any(k in f_btns for k in ("log in", "login", "sign in", "signin")) and "register" not in f_btns:
+                    sc -= 6
+            elif auth_screen == "SUBMISSION_FORM" and url_cnt:
+                sc += 10
+            if sc > best_score:
+                best_score = sc
+                active_form_idx = fi
 
     has_primary_text_input = any(
         (str(f.get("tag") or "").lower() in ("input", "textarea", "contenteditable"))
@@ -997,7 +1242,11 @@ def plan_form_actions(
     fills: List[Dict[str, Any]] = []
     pending_selects: List[Dict[str, Any]] = []
     requires_manual_file = False
+    requires_consent_approval = False
+    missing_required_fields: List[str] = []
+    handled_radio_groups: Set[str] = set()
     dob_group_seq = 0
+    terms_authorized = bool(project_kit.get("authorize_terms_consent"))
 
     for f in fields:
         # If there are multiple forms on the page (e.g. newsletter footer vs login form), scope to active_form_idx
@@ -1043,8 +1292,35 @@ def plan_form_actions(
                 continue
             is_marketing = any(m in desc for m in ("newsletter", "marketing", "promotional", "offers", "updates", "digest"))
             is_terms = any(k in desc for k in ("terms", "agree", "accept", "policy", "privacy", "guidelines", "rules", "18"))
-            if is_terms or (bool(f.get("required")) and not is_marketing):
-                fills.append({"selector": selector, "action": "check", "value": "true", "purpose": "accept_terms"})
+            if is_marketing:
+                continue
+            if is_terms or bool(f.get("required")):
+                if terms_authorized:
+                    fills.append({"selector": selector, "action": "check", "value": "true", "purpose": "accept_terms"})
+                else:
+                    requires_consent_approval = True
+            continue
+
+        # Support radio buttons (`<input type="radio">` and `[role="radio"]`)
+        if ftype == "radio" or str(f.get("role") or "").lower() == "radio":
+            if auth_screen == "LOGIN":
+                continue
+            r_group = str(f.get("name") or selector)
+            if r_group in handled_radio_groups:
+                continue
+            r_pref = str(project_kit.get("account_type") or project_kit.get("role_choice") or "business").lower()
+            if r_pref in desc or (bool(f.get("required")) and any(k in desc for k in ("business", "company", "organization", "personal", "individual"))):
+                fills.append({"selector": selector, "action": "check", "value": "true", "purpose": "radio_choice"})
+                handled_radio_groups.add(r_group)
+            continue
+
+        # Support accessible custom comboboxes (`[role="combobox"]`)
+        if str(f.get("role") or "").lower() == "combobox" and tag != "select":
+            if auth_screen == "LOGIN" or any(ig in desc for ig in IGNORED_SELECT_TOKENS):
+                continue
+            chosen = _match_select_option(f.get("options") or [], category, keywords, desc=desc)
+            if chosen:
+                pending_selects.append({"selector": selector, "action": "select_combobox", "value": chosen, "purpose": "combobox_field"})
             continue
 
         if tag == "select":
@@ -1053,10 +1329,20 @@ def plan_form_actions(
             chosen = _match_select_option(f.get("options") or [], category, keywords, desc=desc)
             if chosen:
                 pending_selects.append({"selector": selector, "action": "select", "value": chosen, "purpose": "select_field"})
+            elif bool(f.get("required")):
+                missing_required_fields.append(desc[:40] or selector)
             continue
 
         # 1. Password & Confirm-Password (`current-password`, `new-password`, `passconf`, `repassword`)
         if ftype == "password" or any(k in desc for k in ("password", "passwd", "passconf", "repass", "conf_pass", "pwd2")):
+            if not password:
+                return {
+                    "mode": "NEEDS_USER_CREDENTIALS",
+                    "auth_screen": auth_screen,
+                    "fills": [],
+                    "submit_selector": None,
+                    "reason": "Authorized password is missing or masked; provide a valid password before continuing.",
+                }
             if cur_val != password:
                 fills.append({"selector": selector, "action": "fill", "value": password, "purpose": "password"})
             else:
@@ -1084,52 +1370,75 @@ def plan_form_actions(
                 fills.append({"selector": selector, "action": "fill", "value": val, "purpose": "username"})
             continue
 
-        # 3. Date of Birth / Age (SIGNUP mode)
-        dob_spec = _resolve_dob_or_age_field(f, desc, dob_group_seq)
+        # 3. Date of Birth / Age (SIGNUP mode — only when explicitly provided in project_kit)
+        dob_spec = _resolve_dob_or_age_field(f, desc, dob_group_seq, project_kit=project_kit)
         if dob_spec is not None:
             if dob_spec["purpose"].startswith("dob_part_"):
                 dob_group_seq += 1
             if cur_val != dob_spec["value"]:
                 fills.append({"selector": selector, **dob_spec})
             continue
+        if any(k in desc for k in ("birth", "dob", "bday", "birthday", "date of birth")) or re.search(r"\b(?:age|your_age|user_age)\b", desc):
+            if bool(f.get("required")):
+                missing_required_fields.append(desc[:40] or selector)
+            continue
 
         # 4. Website / Backlink URL
         if ftype == "url" or any(k in desc for k in ("website", "homepage", "site_url", "web_url", "your_url", "blog_url", "company_url", "link_url", "external_url", "portfolio", "url")):
             if proj_url:
                 fills.append({"selector": selector, "action": "fill", "value": proj_url, "purpose": "project_url"})
+            elif bool(f.get("required")):
+                missing_required_fields.append("website_url")
             continue
 
         # 5. Username / Handle
         if ac == "username" or any(k in desc for k in ("username", "screen_name", "handle", "nick", "slug", "custom_url")):
-            fills.append({"selector": selector, "action": "fill", "value": username, "purpose": "username"})
+            if username:
+                fills.append({"selector": selector, "action": "fill", "value": username, "purpose": "username"})
+            elif bool(f.get("required")):
+                missing_required_fields.append("username")
             continue
 
         if "first_name" in desc or "firstname" in desc or "given-name" in desc:
-            fills.append({"selector": selector, "action": "fill", "value": first_name, "purpose": "first_name"})
+            if first_name:
+                fills.append({"selector": selector, "action": "fill", "value": first_name, "purpose": "first_name"})
+            elif bool(f.get("required")):
+                missing_required_fields.append("first_name")
             continue
 
         if "last_name" in desc or "lastname" in desc or "family-name" in desc:
-            fills.append({"selector": selector, "action": "fill", "value": last_name, "purpose": "last_name"})
+            if last_name:
+                fills.append({"selector": selector, "action": "fill", "value": last_name, "purpose": "last_name"})
+            elif bool(f.get("required")):
+                missing_required_fields.append("last_name")
             continue
 
         if ftype == "tel" or any(k in desc for k in ("phone", "mobile", "telephone")):
             if phone:
                 fills.append({"selector": selector, "action": "fill", "value": phone, "purpose": "phone"})
+            elif bool(f.get("required")):
+                missing_required_fields.append("phone")
             continue
 
         if any(k in desc for k in ("street", "address")):
             if address:
                 fills.append({"selector": selector, "action": "fill", "value": address, "purpose": "address"})
+            elif bool(f.get("required")):
+                missing_required_fields.append("address")
             continue
 
         if "city" in desc or "locality" in desc or "location" in desc:
             if city:
                 fills.append({"selector": selector, "action": "fill", "value": city, "purpose": "city"})
+            elif bool(f.get("required")):
+                missing_required_fields.append("city")
             continue
 
         if "country" in desc:
             if country:
                 fills.append({"selector": selector, "action": "fill", "value": country, "purpose": "country"})
+            elif bool(f.get("required")):
+                missing_required_fields.append("country")
             continue
 
         if any(k in desc for k in ("tag", "keyword", "topic")):
@@ -1144,19 +1453,48 @@ def plan_form_actions(
                 val = generate_contextual_response(project_kit, page_title, page_h1, submission_type)
                 fills.append({"selector": selector, "action": act_kind, "value": val, "purpose": "contextual_reply"})
             elif any(k in desc for k in ("short", "bio", "tagline", "summary", "excerpt", "signature")):
-                fills.append({"selector": selector, "action": act_kind, "value": f"{short_bio} {proj_url}".strip()[:180], "purpose": "short_bio"})
+                if short_bio or proj_url:
+                    fills.append({"selector": selector, "action": act_kind, "value": f"{short_bio} {proj_url}".strip()[:180], "purpose": "short_bio"})
+                elif bool(f.get("required")):
+                    missing_required_fields.append("short_bio")
             else:
-                fills.append({"selector": selector, "action": act_kind, "value": f"{long_desc}\nWebsite: {proj_url}".strip()[:580], "purpose": "description"})
+                if long_desc or proj_url:
+                    fills.append({"selector": selector, "action": act_kind, "value": f"{long_desc}\nWebsite: {proj_url}".strip()[:580], "purpose": "description"})
+                elif bool(f.get("required")):
+                    missing_required_fields.append("description")
             continue
 
         if any(k in desc for k in ("title", "headline", "subject", "listing_name")):
-            headline = f"{brand} — {keywords[0]}" if keywords else brand
-            fills.append({"selector": selector, "action": "fill", "value": headline[:75], "purpose": "title"})
+            if brand:
+                headline = f"{brand} — {keywords[0]}" if keywords else brand
+                fills.append({"selector": selector, "action": "fill", "value": headline[:75], "purpose": "title"})
             continue
 
         if any(k in desc for k in ("company", "business", "brand", "organization", "author", "full_name", "fullname", "your_name", "display_name", "name")):
-            fills.append({"selector": selector, "action": "fill", "value": brand, "purpose": "brand_name"})
+            if brand:
+                fills.append({"selector": selector, "action": "fill", "value": brand, "purpose": "brand_name"})
+            elif bool(f.get("required")):
+                missing_required_fields.append("brand_name")
             continue
+
+    if requires_consent_approval:
+        return {
+            "mode": "NEEDS_USER_CONSENT",
+            "auth_screen": auth_screen,
+            "fills": [],
+            "submit_selector": None,
+            "reason": "Explicit user authorization required before accepting terms/consent agreements.",
+        }
+
+    if auth_screen == "SIGNUP" and missing_required_fields:
+        return {
+            "mode": "NEEDS_USER_REVIEW",
+            "auth_screen": auth_screen,
+            "fills": fills,
+            "submit_selector": None,
+            "missing_required_fields": missing_required_fields,
+            "reason": f"Required signup fields lack explicit user-provided data: {', '.join(missing_required_fields[:4])}",
+        }
 
     meaningful_purposes = {item["purpose"] for item in fills} - {"accept_terms"}
     if meaningful_purposes and pending_selects:
