@@ -1,4 +1,13 @@
 {
+  "files.fm": {
+    "auth_url": "https://files.fm/register",
+    "domain": "files.fm",
+    "last_status": "SUBMITTED",
+    "platform_family": "generic",
+    "profile_or_submit_url": "https://files.fm/register",
+    "success_count": 1,
+    "updated_at": "2026-12-10T06:12:12.548775+00:00"
+  },
   "freead1.net": {
     "credentials": {
       "rizemetricstool@gmail.com": "UgJN4ALy4Yz2!9"

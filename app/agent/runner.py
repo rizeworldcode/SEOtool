@@ -38,6 +38,7 @@ from app.agent.dom_planner import (
     PLATFORM_POST_AUTH_PATHS,
     SIGNUP_TO_LOGIN_ERROR_MARKERS,
     _match_select_option,
+    analyze_page_error_and_action,
     classify_auth_screen,
     classify_login_error,
     detect_human_verification_gate,
@@ -255,7 +256,7 @@ DOM_EXTRACTION_JS = """
   });
 
   const validationErrors = [];
-  queryAllDeep(document, '[role="alert"], [aria-live="assertive"], [aria-live="polite"], .error, .error-message, .invalid-feedback, .field-error, .alert-danger, .alert-error, .toast, .notification, [data-test-id*="error"]').forEach(el => {
+  queryAllDeep(document, '[role="alert"], [aria-live="assertive"], [aria-live="polite"], .error, .error-message, .invalid-feedback, .field-error, .alert-danger, .alert-error, .toast, .notification, .text-danger, .text-red-500, .text-red-600, .help-block, .form-error, .ant-form-item-explain-error, .MuiFormHelperText-root.Mui-error, [data-test-id*="error"]').forEach(el => {
     if (!isVisible(el)) return;
     const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
     if (t && t.length >= 4 && t.length <= 200 && !validationErrors.includes(t)) {
@@ -846,11 +847,26 @@ def _wait_or_prompt_on_gate(
 
 
 def _verify_live_backlink_in_html(html_text: str, project_kit: Dict[str, Any]) -> bool:
-    proj_domain = str(project_kit.get("domain_name") or "").lower().strip()
-    if not proj_domain:
+    """
+    Verify that `project_kit['domain_name']` appears in a real rendered <a> href or visible body text
+    (never from <input> values, <script>, <style>, or <meta> tags).
+    """
+    proj_domain = str(project_kit.get("domain_name") or "").lower().strip().removeprefix("www.")
+    if not proj_domain or not html_text:
         return False
-    low = (html_text or "").lower()
-    return f"//{proj_domain}" in low or f".{proj_domain}" in low
+    try:
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html_text[:350_000], "lxml")
+        for a in soup.find_all("a", href=True):
+            href = str(a.get("href") or "").lower()
+            if proj_domain in href:
+                return True
+        for tag in soup.find_all(["script", "style", "input", "textarea", "meta", "noscript"]):
+            tag.decompose()
+        vis_txt = (soup.body.get_text(" ", strip=True) if soup.body else soup.get_text(" ", strip=True)).lower()
+        return f"//{proj_domain}" in vis_txt or f".{proj_domain}" in vis_txt
+    except Exception:
+        return False
 
 
 def _navigate_resilient_with_status(page: Any, primary_url: str, fallback_url: str) -> tuple[bool, int]:
@@ -1576,38 +1592,55 @@ def _execute_single_task_playwright(
                 last_validation_err = after_errs[0]
             after_err_blob = (" ".join(after_errs) + " " + after_vis_low[:1200]).lower()
 
-            # Check immediate failure classification & Signup <-> Login switch signals right after submitting!
-            err_kind = classify_login_error(after_err_blob, http_status=nav_status)
-            if err_kind in ("RATE_LIMITED", "ACCESS_DENIED", "ACCOUNT_LOCKED"):
+            # Check immediate failure classification, smart error-to-action recovery & Signup <-> Login switch!
+            err_action = analyze_page_error_and_action(after_err_blob, auth_screen=auth_screen, http_status=nav_status)
+            act_code = err_action["action"]
+            if act_code in ("PAUSE_RATE_LIMIT", "PAUSE_ACCESS_DENIED", "PAUSE_LOCKED", "PAUSE_PASSWORD_POLICY", "PAUSE_REQUIRED_FIELD", "PAUSE_CAPTCHA"):
                 _safe_api_update(
                     api, campaign_id, task_id,
                     status="NEEDS_USER_ACTION",
                     submitted_backlink_url=page.url,
-                    notes=f"Stopped: {err_kind} — automated retries halted",
-                    log_line=f"Halted on {err_kind}",
+                    notes=f"{err_action['reason']}: {last_validation_err}" if last_validation_err else err_action["reason"],
+                    log_line=f"Halted ({act_code}): {err_action['reason']}",
                 )
-                console.print(f"[yellow]⏭ Stopped #{task.get('order_index')} ({err_kind}) -> next URL[/yellow]")
+                console.print(f"[yellow]⏭ Stopped #{task.get('order_index')} ({act_code}: {err_action['reason']}) -> next URL[/yellow]")
                 return _close_extra_tabs(context, page, pre_task_pages)
 
-            if auth_screen == "SIGNUP" and switched_auth_count == 0 and any(w in after_err_blob for w in SIGNUP_TO_LOGIN_ERROR_MARKERS):
+            if act_code == "RETRY_NEW_USERNAME" and username_attempt < 3:
+                username_attempt += 1
+                submitted_form_attempts.pop(fp_key, None)
+                console.print(f"  [yellow]↳ Username taken — retrying with alternate handle (#{username_attempt})![/yellow]")
+                continue
+
+            if act_code == "RETRY_URL_FORMAT" and effective_kit.get("project_url"):
+                raw_pu = str(effective_kit["project_url"]).strip()
+                if not raw_pu.startswith(("http://", "https://")):
+                    effective_kit["project_url"] = f"https://{raw_pu}"
+                elif raw_pu.endswith("/"):
+                    effective_kit["project_url"] = raw_pu.rstrip("/")
+                submitted_form_attempts.pop(fp_key, None)
+                console.print("  [yellow]↳ Adjusting website URL format and retrying![/yellow]")
+                continue
+
+            if act_code == "SWITCH_TO_LOGIN" and switched_auth_count == 0:
                 console.print(f"  [yellow]↳ Email already registered on {task.get('domain_name')} — switching to Log In![/yellow]")
                 pending_auth_switch = "TO_LOGIN"
                 switched_auth_count += 1
                 continue
-            if auth_screen == "LOGIN" and switched_auth_count == 0 and err_kind == "ACCOUNT_NOT_FOUND":
+            if act_code == "SWITCH_TO_SIGNUP" and switched_auth_count == 0:
                 console.print(f"  [yellow]↳ Account not registered yet on {task.get('domain_name')} — switching to Sign Up![/yellow]")
                 pending_auth_switch = "TO_SIGNUP"
                 switched_auth_count += 1
                 continue
-            if auth_screen == "LOGIN" and err_kind in ("WRONG_PASSWORD", "INVALID_EMAIL"):
+            if act_code == "PAUSE_WRONG_PASSWORD":
                 _safe_api_update(
                     api, campaign_id, task_id,
                     status="NEEDS_USER_ACTION",
                     submitted_backlink_url=page.url,
-                    notes=f"Login failed ({err_kind}): check credentials",
-                    log_line=f"Login halted on {err_kind} (did not switch to signup)",
+                    notes=f"Login failed ({err_action['reason']}): check credentials",
+                    log_line=f"Login halted on {err_action['reason']} (did not switch to signup)",
                 )
-                console.print(f"[yellow]⏭ Login failed #{task.get('order_index')} ({err_kind}) -> next URL[/yellow]")
+                console.print(f"[yellow]⏭ Login failed #{task.get('order_index')} ({err_action['reason']}) -> next URL[/yellow]")
                 return _close_extra_tabs(context, page, pre_task_pages)
 
             url_changed = page.url.split("#google_vignette")[0] != url_before.split("#google_vignette")[0]
@@ -1668,7 +1701,14 @@ def _execute_single_task_playwright(
             except Exception:
                 pass
 
-            if form_advanced_after_submit and placed_project_url:
+            after_screen_now = classify_auth_screen(after_snap, page_url=page.url, http_status=nav_status)
+            if (
+                form_advanced_after_submit
+                and placed_project_url
+                and not after_errs
+                and (url_changed or has_success_banner)
+                and after_screen_now not in ("LOGIN", "SIGNUP", "AUTH_EMAIL_STEP", "ACCESS_DENIED", "RATE_LIMITED", "PASSWORD_RESET")
+            ):
                 _update_browser_hud(page, task_label, "✓ Backlink form submitted!", color="#22c55e")
                 _safe_api_update(
                     api, campaign_id, task_id,

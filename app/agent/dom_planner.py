@@ -683,6 +683,47 @@ def classify_login_error(err_blob: str, http_status: int = 200) -> str:
     return "UNKNOWN_ERROR"
 
 
+def analyze_page_error_and_action(
+    err_blob: str,
+    auth_screen: str = "",
+    http_status: int = 200,
+) -> Dict[str, str]:
+    """
+    Interpret visible page/form errors and return the exact recovery action:
+      - `SWITCH_TO_LOGIN` / `SWITCH_TO_SIGNUP`
+      - `RETRY_NEW_USERNAME`
+      - `RETRY_URL_FORMAT`
+      - `PAUSE_PASSWORD_POLICY` / `PAUSE_WRONG_PASSWORD` / `PAUSE_REQUIRED_FIELD`
+      - `PAUSE_RATE_LIMIT` / `PAUSE_ACCESS_DENIED` / `PAUSE_LOCKED` / `PAUSE_CAPTCHA`
+      - `NONE`
+    """
+    low = (err_blob or "").lower()
+    err_kind = classify_login_error(low, http_status=http_status)
+    if err_kind == "RATE_LIMITED":
+        return {"action": "PAUSE_RATE_LIMIT", "reason": "Rate limit detected on page"}
+    if err_kind == "ACCESS_DENIED":
+        return {"action": "PAUSE_ACCESS_DENIED", "reason": "Access denied (HTTP 403 / firewall)"}
+    if err_kind == "ACCOUNT_LOCKED":
+        return {"action": "PAUSE_LOCKED", "reason": "Account is locked or suspended"}
+    if auth_screen == "LOGIN" and err_kind in ("WRONG_PASSWORD", "INVALID_EMAIL"):
+        return {"action": "PAUSE_WRONG_PASSWORD", "reason": f"Login rejected ({err_kind})"}
+    if auth_screen == "LOGIN" and err_kind == "ACCOUNT_NOT_FOUND":
+        return {"action": "SWITCH_TO_SIGNUP", "reason": "Account not found on login; switching to signup"}
+    if auth_screen == "SIGNUP" and any(w in low for w in SIGNUP_TO_LOGIN_ERROR_MARKERS):
+        return {"action": "SWITCH_TO_LOGIN", "reason": "Email already registered; switching to login"}
+    if any(tok in low for tok in CAPTCHA_TEXT_MARKERS):
+        return {"action": "PAUSE_CAPTCHA", "reason": "CAPTCHA verification error on page"}
+    if any(tok in low for tok in ("username is taken", "username already", "username unavailable", "username exists", "choose another username", "handle is taken")):
+        return {"action": "RETRY_NEW_USERNAME", "reason": "Username already taken; trying alternate handle"}
+    if any(tok in low for tok in ("password must", "password should", "password requires", "uppercase", "lowercase", "special character", "at least 8", "at least 6", "too short", "weak password")):
+        return {"action": "PAUSE_PASSWORD_POLICY", "reason": "Site password policy not met; update password in Campaign Kit"}
+    if any(tok in low for tok in ("valid url", "invalid url", "include http", "must start with http", "enter a valid website")):
+        return {"action": "RETRY_URL_FORMAT", "reason": "Website URL format rejected by form"}
+    if any(tok in low for tok in ("is required", "field is required", "cannot be blank", "cannot be empty", "please fill out", "this field is mandatory")):
+        return {"action": "PAUSE_REQUIRED_FIELD", "reason": "A required form field is missing or incomplete"}
+    return {"action": "NONE", "reason": ""}
+
+
 def verify_login_outcome(
     before_url: str,
     after_url: str,
