@@ -18,6 +18,7 @@ Strictly read-only with respect to ./data/linkpilot.db (mode=ro).
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import gc
 import gzip
@@ -35,6 +36,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlsplit
 
@@ -4850,6 +4852,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <label>Long Description / Pitch (~350-500 chars)</label>
               <textarea id="agentLongDesc" rows="2" placeholder="Detailed description for directories, business listings &amp; guest pitches..."></textarea>
             </div>
+            <div class="agent-field">
+              <label>PDF Upload (Optional — for PDF Submission Sites)</label>
+              <input type="file" id="agentPdfUpload" accept=".pdf,application/pdf" onchange="uploadAgentAssetFile('pdf', this)" />
+              <div id="agentPdfStatus" style="font-size:0.74rem;color:#64748b;margin-top:0.2rem;">No PDF uploaded</div>
+            </div>
+            <div class="agent-field">
+              <label>PPT / PPTX Upload (Optional — for PPT Submission Sites)</label>
+              <input type="file" id="agentPptUpload" accept=".ppt,.pptx,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation" onchange="uploadAgentAssetFile('ppt', this)" />
+              <div id="agentPptStatus" style="font-size:0.74rem;color:#64748b;margin-top:0.2rem;">No PPT uploaded</div>
+            </div>
           </div>
 
           <!-- Live Campaign Runner Monitor (Shown once Campaign Queue is created) -->
@@ -6791,6 +6803,54 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    window._agentUploadedAssets = window._agentUploadedAssets || { pdf: null, ppt: null };
+
+    async function uploadAgentAssetFile(kind, inputEl) {
+      const file = inputEl && inputEl.files && inputEl.files[0];
+      const statusEl = document.getElementById(kind === 'ppt' ? 'agentPptStatus' : 'agentPdfStatus');
+      if (!file) {
+        window._agentUploadedAssets[kind] = null;
+        if (statusEl) { statusEl.textContent = kind === 'ppt' ? 'No PPT uploaded' : 'No PDF uploaded'; statusEl.style.color = '#64748b'; }
+        return;
+      }
+      if (file.size > 20 * 1024 * 1024) {
+        if (statusEl) { statusEl.textContent = 'File too large (max 20 MB)'; statusEl.style.color = '#dc2626'; }
+        inputEl.value = '';
+        return;
+      }
+      if (statusEl) { statusEl.textContent = `Uploading ${file.name}...`; statusEl.style.color = '#2563eb'; }
+      try {
+        const b64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const res = String(reader.result || '');
+            const idx = res.indexOf(',');
+            resolve(idx >= 0 ? res.slice(idx + 1) : res);
+          };
+          reader.onerror = () => reject(new Error('Could not read file'));
+          reader.readAsDataURL(file);
+        });
+        const resp = await fetch('/api/agent/upload-asset', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': window._lpCsrfToken || '' },
+          body: JSON.stringify({ kind: kind, filename: file.name, content_base64: b64 })
+        });
+        const data = await safeParseJsonResponse(resp);
+        if (!resp.ok || data.status === 'FAILED') {
+          throw new Error(data.error_message || `Upload failed (${resp.status})`);
+        }
+        window._agentUploadedAssets[kind] = { asset_id: data.asset_id, filename: data.filename };
+        if (statusEl) {
+          statusEl.textContent = `✓ Ready: ${data.filename} (${Math.max(1, Math.round((data.size_bytes || 0) / 1024))} KB)`;
+          statusEl.style.color = '#15803d';
+        }
+      } catch (err) {
+        window._agentUploadedAssets[kind] = null;
+        if (statusEl) { statusEl.textContent = `✗ ${err.message || 'Upload failed'}`; statusEl.style.color = '#dc2626'; }
+      }
+    }
+
     async function createBacklinkAgentCampaign() {
       const errBanner = document.getElementById('errorBanner');
       if (errBanner) errBanner.style.display = 'none';
@@ -6830,7 +6890,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         city: (cityCountry[0] || '').trim(),
         country: (cityCountry.slice(1).join(',') || '').trim(),
         short_bio: (document.getElementById('agentShortBio')?.value || '').trim(),
-        long_description: (document.getElementById('agentLongDesc')?.value || '').trim()
+        long_description: (document.getElementById('agentLongDesc')?.value || '').trim(),
+        pdf_asset_id: (window._agentUploadedAssets?.pdf?.asset_id || ''),
+        pdf_asset_name: (window._agentUploadedAssets?.pdf?.filename || ''),
+        ppt_asset_id: (window._agentUploadedAssets?.ppt?.asset_id || ''),
+        ppt_asset_name: (window._agentUploadedAssets?.ppt?.filename || '')
       };
 
       const btn = document.getElementById('agentCreateCampaignBtn');
@@ -7823,6 +7887,40 @@ def handle_web_request(
                 "csrf_token": sess["csrf_token"],
             }
 
+        if path.startswith("/api/agent/assets/"):
+            is_worker = _is_agent_request_authorized(headers)
+            is_admin = _is_agent_admin_authorized(headers)
+            dash_sess = _validate_dashboard_session(headers)
+            open_dev_dash = not _is_dashboard_auth_required()
+            if not (is_worker or is_admin or dash_sess or open_dev_dash):
+                return int(HTTPStatus.UNAUTHORIZED), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Unauthorized: authentication required.",
+                }
+            asset_id = path.split("/api/agent/assets/", 1)[1].strip("/")
+            if not re.fullmatch(r"(?:pdf|ppt)_[a-f0-9]{16}\.(?:pdf|ppt|pptx)", asset_id):
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Invalid asset id.",
+                }
+            asset_path = Path("./data/agent_assets") / asset_id
+            if not asset_path.is_file():
+                return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Asset not found.",
+                }
+            ext = asset_path.suffix.lower()
+            ctype = (
+                "application/pdf"
+                if ext == ".pdf"
+                else (
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                    if ext == ".pptx"
+                    else "application/vnd.ms-powerpoint"
+                )
+            )
+            return int(HTTPStatus.OK), ctype, asset_path.read_bytes()
+
         if path.startswith("/api/agent/campaigns/"):
             is_worker = _is_agent_request_authorized(headers)
             is_admin = _is_agent_admin_authorized(headers)
@@ -8055,7 +8153,7 @@ def handle_web_request(
             dash_sess = _validate_dashboard_session(headers)
             open_dev_dash = (
                 (not _is_dashboard_auth_required())
-                and path in ("/api/agent/autofill-project", "/api/agent/campaigns", "/api/agent/update-task")
+                and path in ("/api/agent/autofill-project", "/api/agent/campaigns", "/api/agent/update-task", "/api/agent/upload-asset")
             )
 
             if not (is_worker or is_admin or dash_sess or open_dev_dash):
@@ -8111,6 +8209,63 @@ def handle_web_request(
                     "status": "FAILED",
                     "error_message": str(exc),
                 }
+
+        if path == "/api/agent/upload-asset":
+            try:
+                body = json.loads(raw_body or "{}")
+            except json.JSONDecodeError:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Invalid JSON request body.",
+                }
+            kind = str(body.get("kind") or "").strip().lower()
+            filename = os.path.basename(str(body.get("filename") or "").strip())
+            b64_data = str(body.get("content_base64") or "").strip()
+            if kind not in ("pdf", "ppt") or not filename or not b64_data:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "kind ('pdf'|'ppt'), filename, and content_base64 are required.",
+                }
+            ext = os.path.splitext(filename)[1].lower()
+            allowed_exts = {".pdf"} if kind == "pdf" else {".ppt", ".pptx"}
+            if ext not in allowed_exts:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": f"Invalid file extension '{ext}' for {kind} upload.",
+                }
+            try:
+                raw_bytes = base64.b64decode(b64_data, validate=True)
+            except Exception:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Invalid base64 payload.",
+                }
+            if not raw_bytes or len(raw_bytes) > 20 * 1024 * 1024:
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "File must be between 1 byte and 20 MB.",
+                }
+            if kind == "pdf" and not raw_bytes.startswith(b"%PDF-"):
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Uploaded file is not a valid PDF document.",
+                }
+            if kind == "ppt" and not (raw_bytes.startswith(b"PK\x03\x04") or raw_bytes.startswith(b"\xd0\xcf\x11\xe0")):
+                return int(HTTPStatus.BAD_REQUEST), "application/json; charset=utf-8", {
+                    "status": "FAILED",
+                    "error_message": "Uploaded file is not a valid PPT/PPTX presentation.",
+                }
+            assets_dir = Path("./data/agent_assets")
+            assets_dir.mkdir(parents=True, exist_ok=True)
+            asset_id = f"{kind}_{secrets.token_hex(8)}{ext}"
+            (assets_dir / asset_id).write_bytes(raw_bytes)
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", {
+                "status": "OK",
+                "asset_id": asset_id,
+                "kind": kind,
+                "filename": filename[:120],
+                "size_bytes": len(raw_bytes),
+            }
 
         if path == "/api/agent/campaigns":
             try:

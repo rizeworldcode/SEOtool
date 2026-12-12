@@ -232,6 +232,7 @@ DOM_EXTRACTION_JS = """
       placeholder: el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || '',
       aria_label: el.getAttribute('aria-label') || '',
       autocomplete: el.getAttribute('autocomplete') || '',
+      accept: el.getAttribute('accept') || '',
       required: Boolean(el.required || el.getAttribute('aria-required') === 'true'),
       checked: Boolean(el.checked || el.getAttribute('aria-checked') === 'true'),
       label: labelTxt.replace(/\\s+/g, ' ').trim().slice(0, 120),
@@ -519,6 +520,24 @@ class AgentApiClient:
         resp = self.http.get(f"{self.base_url}/api/agent/campaigns/{campaign_id}")
         resp.raise_for_status()
         return resp.json()
+
+    def download_asset(self, asset_id: str, dest_dir: str) -> str:
+        safe_id = os.path.basename(str(asset_id or "").strip())
+        if not safe_id:
+            return ""
+        dest_path = os.path.join(dest_dir, safe_id)
+        if os.path.exists(dest_path):
+            return dest_path
+        try:
+            resp = self.http.get(f"{self.base_url}/api/agent/assets/{safe_id}")
+            if resp.status_code != 200 or not resp.content:
+                return ""
+            os.makedirs(dest_dir, exist_ok=True)
+            with open(dest_path, "wb") as fh:
+                fh.write(resp.content)
+            return dest_path
+        except Exception:
+            return ""
 
     def claim_next_task(self, campaign_id: str, worker_id: str) -> Dict[str, Any]:
         self.worker_id = worker_id
@@ -2573,6 +2592,31 @@ def _run_assisted_system_browser_loop(
         api.update_task(campaign_id, task["task_id"], status=st, submitted_backlink_url=url, log_line=f"Marked {st}")
 
 
+def _resolve_campaign_assets(
+    api: AgentApiClient,
+    kit: Dict[str, Any],
+    temp_asset_dir: str,
+    pdf_override: str = "",
+    ppt_override: str = "",
+) -> Dict[str, Any]:
+    """Ensure uploaded PDF/PPT assets (or local CLI overrides) are available as local file paths."""
+    updated = dict(kit or {})
+    if pdf_override and os.path.exists(pdf_override):
+        updated["pdf_file_path"] = os.path.abspath(pdf_override)
+    elif updated.get("pdf_asset_id") and not (updated.get("pdf_file_path") and os.path.exists(str(updated.get("pdf_file_path")))):
+        dl = api.download_asset(str(updated["pdf_asset_id"]), temp_asset_dir)
+        if dl:
+            updated["pdf_file_path"] = dl
+
+    if ppt_override and os.path.exists(ppt_override):
+        updated["ppt_file_path"] = os.path.abspath(ppt_override)
+    elif updated.get("ppt_asset_id") and not (updated.get("ppt_file_path") and os.path.exists(str(updated.get("ppt_file_path")))):
+        dl = api.download_asset(str(updated["ppt_asset_id"]), temp_asset_dir)
+        if dl:
+            updated["ppt_file_path"] = dl
+    return updated
+
+
 def run_local_browser_agent(
     campaign_id: str = "latest",
     server_url: str = "https://rizemetricstool.com",
@@ -2590,6 +2634,8 @@ def run_local_browser_agent(
     isolated_profile: bool = True,
     teach_mode: bool = False,
     accept_terms: bool = False,
+    pdf_path: str = "",
+    ppt_path: str = "",
 ) -> None:
     """Entry point for `./dataengine agent run`."""
     worker_id = f"desktop-{os.uname().nodename if hasattr(os, 'uname') else 'local'}"
@@ -2652,6 +2698,7 @@ def run_local_browser_agent(
         return
 
     current_task_id: Optional[str] = None
+    temp_asset_dir = tempfile.mkdtemp(prefix="lp_assets_")
     expected_email = str(camp_kit.get("contact_email") or "").strip()
     active_profile_dir = (
         _create_isolated_profile_dir(campaign_id)
@@ -2715,6 +2762,13 @@ def run_local_browser_agent(
                     )
                     if accept_terms:
                         merged_kit["authorize_terms_consent"] = True
+                    merged_kit = _resolve_campaign_assets(
+                        api,
+                        merged_kit,
+                        temp_asset_dir,
+                        pdf_override=pdf_path,
+                        ppt_override=ppt_path,
+                    )
                     page = _execute_single_task_playwright(
                         context=context,
                         page=page,
@@ -2738,6 +2792,7 @@ def run_local_browser_agent(
                     pass
                 if isolated_profile:
                     _cleanup_isolated_profile_dir(active_profile_dir)
+                shutil.rmtree(temp_asset_dir, ignore_errors=True)
     except KeyboardInterrupt:
         if current_task_id:
             _safe_api_update(

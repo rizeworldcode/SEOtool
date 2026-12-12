@@ -805,6 +805,90 @@ def test_teach_mode_safe_learning_and_playbook_replay(tmp_path):
     assert resumed_plan["submit_selector"] == "#post"
 
 
+def test_pdf_and_ppt_asset_upload_and_smart_selection(tmp_path, monkeypatch):
+    import base64
+    import json
+    from pathlib import Path
+    from app.web import server as srv
+
+    pdf_file = tmp_path / "company.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4\n%test\n")
+    ppt_file = tmp_path / "slides.pptx"
+    ppt_file.write_bytes(b"PK\x03\x04testpptx")
+
+    kit_assets = {**BASE_KIT, "pdf_file_path": str(pdf_file), "ppt_file_path": str(ppt_file)}
+
+    ppt_dom = {
+        "page_title": "Upload Presentation",
+        "h1": "Upload PPT",
+        "fields": [
+            {"selector": "#title", "tag": "input", "type": "text", "name": "title", "label": "Title"},
+            {"selector": "#file", "tag": "input", "type": "file", "name": "presentation", "accept": ".ppt,.pptx", "label": "Upload PPT"},
+        ],
+        "buttons": [{"selector": "#submit", "type": "submit", "text": "Upload"}],
+        "links": [],
+    }
+    p_ppt = plan_form_actions(ppt_dom, kit_assets, "PDF / Doc Submission", page_url="https://slides.test/upload")
+    assert p_ppt["mode"] == "FILL_AND_SUBMIT"
+    upload_ppt = [f for f in p_ppt["fills"] if f["action"] == "upload"][0]
+    assert upload_ppt["value"] == str(ppt_file)
+
+    pdf_dom = {
+        "page_title": "Upload PDF",
+        "h1": "Upload PDF",
+        "fields": [
+            {"selector": "#title", "tag": "input", "type": "text", "name": "title", "label": "Title"},
+            {"selector": "#file", "tag": "input", "type": "file", "name": "document", "accept": ".pdf", "label": "Select PDF"},
+        ],
+        "buttons": [{"selector": "#submit", "type": "submit", "text": "Upload"}],
+        "links": [],
+    }
+    p_pdf = plan_form_actions(pdf_dom, kit_assets, "PDF / Doc Submission", page_url="https://pdf.test/upload")
+    assert p_pdf["mode"] == "FILL_AND_SUBMIT"
+    upload_pdf = [f for f in p_pdf["fills"] if f["action"] == "upload"][0]
+    assert upload_pdf["value"] == str(pdf_file)
+
+    # Server upload + download endpoint validation (isolated in tmp_path via monkeypatch cwd)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(srv, "_is_agent_request_authorized", lambda _h: True)
+    monkeypatch.setattr(srv, "_is_dashboard_auth_required", lambda: False)
+
+    bad_status, _, _ = srv.handle_web_request(
+        method="POST",
+        raw_path="/api/agent/upload-asset",
+        raw_body=json.dumps({
+            "kind": "pdf",
+            "filename": "fake.pdf",
+            "content_base64": base64.b64encode(b"NOT_A_PDF").decode(),
+        }),
+        headers={"Authorization": "Bearer test"},
+    )
+    assert bad_status == 400
+
+    ok_status, _, ok_payload = srv.handle_web_request(
+        method="POST",
+        raw_path="/api/agent/upload-asset",
+        raw_body=json.dumps({
+            "kind": "pdf",
+            "filename": "brochure.pdf",
+            "content_base64": base64.b64encode(b"%PDF-1.4\nhello").decode(),
+        }),
+        headers={"Authorization": "Bearer test"},
+    )
+    assert ok_status == 200
+    assert ok_payload["asset_id"].startswith("pdf_")
+    assert Path("./data/agent_assets", ok_payload["asset_id"]).exists()
+
+    get_status, get_ctype, get_bytes = srv.handle_web_request(
+        method="GET",
+        raw_path=f"/api/agent/assets/{ok_payload['asset_id']}",
+        headers={"Authorization": "Bearer test"},
+    )
+    assert get_status == 200
+    assert get_ctype == "application/pdf"
+    assert get_bytes.startswith(b"%PDF-1.4")
+
+
 
 
 

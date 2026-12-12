@@ -1510,9 +1510,33 @@ def plan_form_actions(
             continue
 
         if ftype == "file":
-            local_asset = str(project_kit.get("asset_file_path") or "").strip()
-            if local_asset and os.path.exists(local_asset):
-                fills.append({"selector": selector, "action": "upload", "value": local_asset, "purpose": "file_upload"})
+            accept_low = str(f.get("accept") or "").lower()
+            pdf_path = str(project_kit.get("pdf_file_path") or "").strip()
+            ppt_path = str(project_kit.get("ppt_file_path") or "").strip()
+            generic_path = str(project_kit.get("asset_file_path") or "").strip()
+
+            wants_ppt = any(k in desc for k in ("ppt", "pptx", "powerpoint", "presentation", "slide")) or (
+                ".ppt" in accept_low and ".pdf" not in accept_low
+            )
+            wants_pdf = any(k in desc for k in ("pdf", "document", "ebook", "whitepaper", "brochure")) or (
+                ".pdf" in accept_low
+            ) or submission_type == "PDF / Doc Submission"
+
+            candidates: List[str] = []
+            if wants_ppt:
+                candidates = [ppt_path, generic_path]
+                if not accept_low or ".pdf" in accept_low:
+                    candidates.append(pdf_path)
+            elif wants_pdf:
+                candidates = [pdf_path, generic_path]
+                if not accept_low or ".ppt" in accept_low:
+                    candidates.append(ppt_path)
+            else:
+                candidates = [generic_path, pdf_path, ppt_path]
+
+            chosen_asset = next((c for c in candidates if c and os.path.exists(c)), "")
+            if chosen_asset:
+                fills.append({"selector": selector, "action": "upload", "value": chosen_asset, "purpose": "file_upload"})
             else:
                 requires_manual_file = True
             continue
