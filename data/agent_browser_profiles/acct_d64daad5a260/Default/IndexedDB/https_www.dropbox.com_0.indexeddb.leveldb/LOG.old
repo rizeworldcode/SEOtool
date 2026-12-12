@@ -1,0 +1,12 @@
+2026/12/10-15:44:03.244 6b323e Reusing MANIFEST /Volumes/HIKVISION/seo-automation/data/agent_browser_profiles/acct_d64daad5a260/Default/IndexedDB/https_www.dropbox.com_0.indexeddb.leveldb/MANIFEST-000001
+2026/12/10-15:44:03.246 6b323e Recovering log #4
+2026/12/10-15:44:03.286 6b323e Reusing old log /Volumes/HIKVISION/seo-automation/data/agent_browser_profiles/acct_d64daad5a260/Default/IndexedDB/https_www.dropbox.com_0.indexeddb.leveldb/000004.log 
+2026/12/10-15:44:15.588 6b322e Level-0 table #8: started
+2026/12/10-15:44:15.730 6b322e Level-0 table #8: 1161747 bytes OK
+2026/12/10-15:44:15.737 6b322e Delete type=0 #4
+2026/12/10-15:44:17.238 6b323d Compacting 1@1 + 1@2 files
+2026/12/10-15:44:17.261 6b323d Generated table #9@1: 475 keys, 50053 bytes
+2026/12/10-15:44:17.261 6b323d Compacted 1@1 + 1@2 files => 50053 bytes
+2026/12/10-15:44:17.273 6b323d compacted to: files[ 0 0 1 0 0 0 0 ]
+2026/12/10-15:44:17.274 6b323d Delete type=2 #5
+2026/12/10-15:44:17.274 6b323d Delete type=2 #8

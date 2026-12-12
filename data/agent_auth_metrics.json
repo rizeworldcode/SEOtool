@@ -1,0 +1,40 @@
+{
+  "attempts": [
+    {
+      "domain": "jottacloud.com",
+      "false_success": false,
+      "flow": "LOGIN",
+      "human_handoff": false,
+      "outcome": "FAILED",
+      "recovered": false,
+      "ts": "2026-12-10T10:15:17.387027+00:00"
+    },
+    {
+      "domain": "globaladstorm.com",
+      "false_success": false,
+      "flow": "CAPTCHA",
+      "human_handoff": true,
+      "outcome": "CLEARED",
+      "recovered": true,
+      "ts": "2026-12-12T06:08:17.727565+00:00"
+    },
+    {
+      "domain": "globaladstorm.com",
+      "false_success": false,
+      "flow": "CAPTCHA",
+      "human_handoff": true,
+      "outcome": "CLEARED",
+      "recovered": true,
+      "ts": "2026-12-12T06:09:31.222973+00:00"
+    },
+    {
+      "domain": "viewfreeads.com",
+      "false_success": false,
+      "flow": "CAPTCHA",
+      "human_handoff": true,
+      "outcome": "CLEARED",
+      "recovered": true,
+      "ts": "2026-12-12T06:14:23.936291+00:00"
+    }
+  ]
+}

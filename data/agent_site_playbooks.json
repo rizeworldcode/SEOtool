@@ -1,4 +1,21 @@
 {
+  "dropbox.com": {
+    "confidence": 0.5,
+    "domain": "dropbox.com",
+    "failure_count": 0,
+    "nav_steps": [
+      {
+        "kind": "click",
+        "label": "Upload",
+        "selector": "button",
+        "url": "https://www.dropbox.com/home"
+      }
+    ],
+    "platform_family": "generic",
+    "success_count": 0,
+    "updated_at": "2026-12-12T06:00:41.720459+00:00",
+    "version": 1
+  },
   "files.fm": {
     "auth_url": "https://files.fm/register",
     "domain": "files.fm",
@@ -18,22 +35,100 @@
     "updated_at": "2026-12-07T10:24:42.788572+00:00"
   },
   "freeclassifiedssites.com": {
+    "confidence": 0.5,
     "credentials": {
       "rizemetricstool@gmail.com": "UgJN4ALy4Yz2!9"
     },
     "domain": "freeclassifiedssites.com",
+    "failure_count": 0,
+    "nav_steps": [
+      {
+        "kind": "click",
+        "label": "India",
+        "selector": "a",
+        "url": "https://www.freeclassifiedssites.com/"
+      }
+    ],
     "platform_family": "classifieds",
     "success_count": 0,
-    "updated_at": "2026-12-07T09:40:11.182563+00:00"
+    "updated_at": "2026-12-12T06:06:38.986831+00:00",
+    "version": 1
   },
   "globaladstorm.com": {
+    "confidence": 0.67,
     "credentials": {
       "rizemetricstool@gmail.com": "UgJN4ALy4Yz2!9"
     },
     "domain": "globaladstorm.com",
+    "failure_count": 0,
+    "field_hints": {
+      "description": [
+        "label:SEO Description",
+        "#seo_desc"
+      ],
+      "email": [
+        "label:Email*",
+        "#email"
+      ],
+      "project_url": [
+        "label:Website URL (Please include http or https.)",
+        "#web_url"
+      ],
+      "title": [
+        "label:Title*",
+        "#title"
+      ]
+    },
+    "history": [
+      {
+        "auth_url": null,
+        "platform_family": "classifieds",
+        "profile_or_submit_url": null,
+        "updated_at": "2026-12-12T06:08:04.536796+00:00",
+        "version": 1
+      }
+    ],
+    "last_status": "SUBMITTED",
+    "last_verified_at": "2026-12-12T06:13:41.688206+00:00",
+    "nav_steps": [
+      {
+        "kind": "click",
+        "label": "Post Now",
+        "selector": "#post_now",
+        "url": "https://www.globaladstorm.com/ad/india/services/education/"
+      }
+    ],
     "platform_family": "classifieds",
-    "success_count": 0,
-    "updated_at": "2026-12-07T09:40:33.559439+00:00"
+    "profile_or_submit_url": "https://www.globaladstorm.com/ad/india/services/education/",
+    "success_count": 1,
+    "updated_at": "2026-12-12T06:13:41.688264+00:00",
+    "version": 8
+  },
+  "heyzine.com": {
+    "confidence": 0.67,
+    "domain": "heyzine.com",
+    "failure_count": 0,
+    "field_hints": {
+      "title": [
+        "label:Title",
+        "#txtTitle"
+      ]
+    },
+    "last_status": "SUBMITTED",
+    "last_verified_at": "2026-12-12T05:38:25.035634+00:00",
+    "nav_steps": [
+      {
+        "kind": "click",
+        "label": "Sign Up",
+        "selector": "a",
+        "url": "https://heyzine.com/"
+      }
+    ],
+    "platform_family": "generic",
+    "profile_or_submit_url": "https://heyzine.com/",
+    "success_count": 1,
+    "updated_at": "2026-12-12T05:38:25.035890+00:00",
+    "version": 1
   },
   "medium.com": {
     "auth_url": "https://medium.com/",
@@ -43,5 +138,44 @@
     "profile_or_submit_url": "https://medium.com/new-story",
     "success_count": 1,
     "updated_at": "2026-12-10T06:46:56.743956+00:00"
+  },
+  "slideserve.com": {
+    "confidence": 0.5,
+    "domain": "slideserve.com",
+    "failure_count": 0,
+    "platform_family": "generic",
+    "success_count": 0,
+    "updated_at": "2026-12-12T06:03:21.472701+00:00",
+    "version": 2
+  },
+  "u.pcloud.link": {
+    "confidence": 0.5,
+    "domain": "u.pcloud.link",
+    "failure_count": 0,
+    "nav_steps": [
+      {
+        "kind": "click",
+        "label": "Add",
+        "selector": "button",
+        "url": "https://u.pcloud.link/"
+      },
+      {
+        "kind": "click",
+        "label": "Files",
+        "selector": "li",
+        "url": "https://u.pcloud.link/"
+      },
+      {
+        "kind": "click",
+        "label": "Continue",
+        "selector": "button",
+        "url": "https://u.pcloud.link/"
+      }
+    ],
+    "platform_family": "generic",
+    "profile_or_submit_url": "https://u.pcloud.link/",
+    "success_count": 0,
+    "updated_at": "2026-12-12T05:59:11.665321+00:00",
+    "version": 2
   }
 }

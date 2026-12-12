@@ -41,11 +41,13 @@ from app.agent.dom_planner import (
     _match_select_option,
     analyze_page_error_and_action,
     classify_auth_screen,
+    classify_auth_screen_detailed,
     classify_login_error,
     detect_human_verification_gate,
     detect_platform_family,
     is_logged_in_screen,
     plan_form_actions,
+    validate_planned_action,
     verify_login_outcome,
 )
 from app.agent.email_verifier import poll_inbox_for_verification
@@ -53,6 +55,9 @@ from app.agent.site_playbooks import (
     DEFAULT_PLAYBOOK_PATH,
     get_site_playbook,
     get_verified_password,
+    is_playbook_stale,
+    record_auth_attempt,
+    record_playbook_failure,
     record_site_playbook,
 )
 from app.authority.submission_classifier import detect_submission_opportunity
@@ -228,6 +233,7 @@ DOM_EXTRACTION_JS = """
       aria_label: el.getAttribute('aria-label') || '',
       autocomplete: el.getAttribute('autocomplete') || '',
       required: Boolean(el.required || el.getAttribute('aria-required') === 'true'),
+      checked: Boolean(el.checked || el.getAttribute('aria-checked') === 'true'),
       label: labelTxt.replace(/\\s+/g, ' ').trim().slice(0, 120),
       current_value: curVal.slice(0, 140),
       maxlength: Number.isFinite(maxLen) && maxLen > 0 ? maxLen : 0,
@@ -267,7 +273,9 @@ DOM_EXTRACTION_JS = """
   const validationErrors = [];
   queryAllDeep(document, '[role="alert"], [aria-live="assertive"], [aria-live="polite"], .error, .error-message, .invalid-feedback, .field-error, .alert-danger, .alert-error, .toast, .notification, .text-danger, .text-red-500, .text-red-600, .help-block, .form-error, .ant-form-item-explain-error, .MuiFormHelperText-root.Mui-error, [data-test-id*="error"]').forEach(el => {
     if (!isVisible(el)) return;
+    if (el.closest('select, [role="listbox"], [role="combobox"], [role="menu"]')) return;
     const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+    if (/^(english|español|français|deutsch|हिन्दी|português|italiano)\b/i.test(t) && t.length < 40) return;
     if (t && t.length >= 4 && t.length <= 200 && !validationErrors.includes(t)) {
       validationErrors.push(t);
     }
@@ -342,21 +350,26 @@ def _update_browser_hud(
     color: str = "#4f46e5",
     show_skip: bool = False,
     show_verified_btn: bool = False,
+    show_teach: bool = False,
 ) -> None:
     try:
         page.evaluate(
-            """([t, d, c, sk, vb]) => {
+            """([t, d, c, sk, vb, tc]) => {
               let hud = document.getElementById('lp-agent-hud');
               if (!hud) {
                 hud = document.createElement('div');
                 hud.id = 'lp-agent-hud';
-                hud.style.cssText = 'position:fixed;top:12px;right:12px;z-index:2147483647;background:#0f172a;color:#f8fafc;padding:10px 14px;border-radius:12px;font-family:system-ui,-apple-system,sans-serif;font-size:12px;line-height:1.4;box-shadow:0 10px 25px rgba(0,0,0,0.35);border-left:4px solid ' + c + ';max-width:380px;pointer-events:none;';
+                hud.style.cssText = 'position:fixed;top:12px;right:12px;z-index:2147483647;background:#0f172a;color:#f8fafc;padding:10px 14px;border-radius:12px;font-family:system-ui,-apple-system,sans-serif;font-size:12px;line-height:1.4;box-shadow:0 10px 25px rgba(0,0,0,0.35);border-left:4px solid ' + c + ';max-width:400px;pointer-events:none;';
                 document.documentElement.appendChild(hud);
               }
               hud.style.borderLeftColor = c;
               let actionsHtml = '';
-              if (vb || sk) {
+              if (vb || sk || tc) {
                 actionsHtml = '<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;">';
+                if (tc) {
+                  actionsHtml += '<button id="lp-hud-teach-resume" type="button" style="pointer-events:auto;cursor:pointer;background:#0284c7;color:#ffffff;border:none;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700;">▶ Agent Resume</button>';
+                  actionsHtml += '<button id="lp-hud-teach-done" type="button" style="pointer-events:auto;cursor:pointer;background:#16a34a;color:#ffffff;border:none;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700;">✓ Done & Next</button>';
+                }
                 if (vb) {
                   actionsHtml += '<button id="lp-hud-verified-btn" type="button" style="pointer-events:auto;cursor:pointer;background:#16a34a;color:#ffffff;border:none;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700;">Mail Verified — Continue</button>';
                 }
@@ -374,8 +387,16 @@ def _update_browser_hud(
               if (sBtn) {
                 sBtn.onclick = () => { window.__lpSkipTask = true; };
               }
+              const trBtn = document.getElementById('lp-hud-teach-resume');
+              if (trBtn) {
+                trBtn.onclick = () => { window.__lpTeachAction = 'resume'; };
+              }
+              const tdBtn = document.getElementById('lp-hud-teach-done');
+              if (tdBtn) {
+                tdBtn.onclick = () => { window.__lpTeachAction = 'done'; };
+              }
             }""",
-            [title[:80], detail[:170], color, bool(show_skip), bool(show_verified_btn)],
+            [title[:80], detail[:170], color, bool(show_skip), bool(show_verified_btn), bool(show_teach)],
         )
     except Exception:
         pass
@@ -398,9 +419,35 @@ def _highlight_element(page: Any, selector: str) -> None:
         pass
 
 
-def _fill_field_atomic(page: Any, selector: str, value: str, action_type: str = "fill") -> bool:
+def _resolve_semantic_locator(
+    page: Any,
+    selector: str,
+    label_hint: str = "",
+    role_hint: str = "",
+) -> Any:
+    """
+    Prefer Playwright accessible locators (`get_by_label` / `get_by_role`) when they
+    uniquely identify a single visible control, then fall back to the inspected CSS selector.
+    """
+    lbl = str(label_hint or "").strip()
+    if lbl:
+        try:
+            if role_hint in ("button", "link") and hasattr(page, "get_by_role"):
+                cand = page.get_by_role(role_hint, name=lbl, exact=True)
+                if cand.count() == 1 and cand.first.is_visible():
+                    return cand.first
+            elif not role_hint and hasattr(page, "get_by_label"):
+                cand = page.get_by_label(lbl, exact=True)
+                if cand.count() == 1 and cand.first.is_visible():
+                    return cand.first
+        except Exception:
+            pass
+    return page.locator(selector).first
+
+
+def _fill_field_atomic(page: Any, selector: str, value: str, action_type: str = "fill", label_hint: str = "") -> bool:
     _highlight_element(page, selector)
-    loc = page.locator(selector).first
+    loc = _resolve_semantic_locator(page, selector, label_hint=label_hint)
     try:
         if action_type == "fill_date":
             loc.fill(value, timeout=3500)
@@ -1158,6 +1205,264 @@ def _safe_api_update(api: Optional[AgentApiClient], campaign_id: str, task_id: s
         pass
 
 
+def _safe_record_site_playbook(domain_or_url: str, **kwargs: Any) -> None:
+    """
+    Persist playbook updates safely: if LINKPILOT_MASTER_KEY is unavailable in the local CLI
+    environment, skip encrypted credential storage (never store plaintext) and still save
+    non-secret route/platform metadata.
+    """
+    try:
+        record_site_playbook(domain_or_url, **kwargs)
+    except Exception as exc:
+        if "MasterKeyConfigurationError" in type(exc).__name__ or "LINKPILOT_MASTER_KEY" in str(exc):
+            safe_kw = {k: v for k, v in kwargs.items() if k not in ("verified_email", "verified_password")}
+            try:
+                record_site_playbook(domain_or_url, **safe_kw)
+            except Exception:
+                pass
+        else:
+            raise
+
+
+TEACH_OBSERVER_JS = """
+() => {
+  if (window.__lpTeachInstalled) return;
+  window.__lpTeachInstalled = true;
+  const KEY = '__lp_teach_events_v1';
+  function loadEvents() {
+    try {
+      return JSON.parse(sessionStorage.getItem(KEY) || '[]') || [];
+    } catch (e) {
+      return window.__lpTeachEvents || [];
+    }
+  }
+  function saveEvent(ev) {
+    const arr = loadEvents();
+    arr.push(ev);
+    const trimmed = arr.slice(-40);
+    window.__lpTeachEvents = trimmed;
+    try { sessionStorage.setItem(KEY, JSON.stringify(trimmed)); } catch (e) {}
+  }
+  function safeSelector(el) {
+    if (!el) return '';
+    if (el.id && /^[a-zA-Z][a-zA-Z0-9_\\-:.]*$/.test(el.id)) return '#' + el.id;
+    const nm = el.getAttribute && el.getAttribute('name');
+    if (nm) return el.tagName.toLowerCase() + '[name="' + nm.replace(/"/g, '') + '"]';
+    return el.tagName ? el.tagName.toLowerCase() : '';
+  }
+  function labelFor(el) {
+    if (!el) return '';
+    if (el.id) {
+      const lbl = document.querySelector('label[for="' + el.id.replace(/"/g, '') + '"]');
+      if (lbl && lbl.innerText) return lbl.innerText.replace(/\\s+/g, ' ').trim().slice(0, 80);
+    }
+    const wrap = el.closest && el.closest('label');
+    if (wrap && wrap.innerText) return wrap.innerText.replace(/\\s+/g, ' ').trim().slice(0, 80);
+    return (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder'))) || '';
+  }
+  document.addEventListener('click', (e) => {
+    const t = e.target && e.target.closest ? e.target.closest('a, button, [role="button"], [role="menuitem"], [role="tab"], [role="option"], input[type="submit"]') : e.target;
+    if (!t || t.id === 'lp-agent-hud' || (t.closest && t.closest('#lp-agent-hud'))) return;
+    saveEvent({
+      kind: 'click',
+      tag: (t.tagName || '').toLowerCase(),
+      label: ((t.innerText || labelFor(t) || '').replace(/\\s+/g, ' ').trim()).slice(0, 80),
+      selector: safeSelector(t),
+      href: (t.getAttribute && t.getAttribute('href')) || '',
+      url: window.location.href.split('#')[0]
+    });
+  }, true);
+  function recordFieldEvent(t) {
+    if (!t || (t.closest && t.closest('#lp-agent-hud'))) return;
+    const tag = (t.tagName || '').toLowerCase();
+    if (!['input', 'textarea', 'select'].includes(tag) && !t.isContentEditable) return;
+    const tp = (t.getAttribute && t.getAttribute('type') || 'text').toLowerCase();
+    // Never capture field values or password/hidden fields
+    if (tp === 'password' || tp === 'hidden') return;
+    saveEvent({
+      kind: 'field',
+      tag: tag,
+      type: tp,
+      name: (t.getAttribute && t.getAttribute('name')) || '',
+      label: labelFor(t),
+      selector: safeSelector(t),
+      url: window.location.href.split('#')[0]
+    });
+  }
+  document.addEventListener('change', (e) => recordFieldEvent(e.target), true);
+  document.addEventListener('focusout', (e) => recordFieldEvent(e.target), true);
+}
+"""
+
+
+def _extract_safe_teach_learning(raw_events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Convert raw non-secret DOM observer events into playbook `nav_steps`,
+    `field_hints`, and `profile_or_submit_url`. Never stores field values or passwords.
+    """
+    nav_steps: List[Dict[str, str]] = []
+    seen_nav: Set[tuple] = set()
+    field_hints: Dict[str, List[str]] = {}
+    profile_or_submit_url = ""
+
+    for ev in (raw_events or []):
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind") or "")
+        url_clean = str(ev.get("url") or "").split("?")[0][:200]
+        if kind == "click":
+            lbl = str(ev.get("label") or "").strip()[:80]
+            sel = str(ev.get("selector") or "").strip()[:120]
+            key = (sel, lbl.lower())
+            if (sel or lbl) and key not in seen_nav:
+                seen_nav.add(key)
+                nav_steps.append({"kind": "click", "label": lbl, "selector": sel, "url": url_clean})
+        elif kind == "field":
+            tp = str(ev.get("type") or "").lower()
+            if tp in ("password", "hidden"):
+                continue
+            sel = str(ev.get("selector") or "").strip()[:120]
+            lbl = str(ev.get("label") or "").strip()[:80]
+            nm = str(ev.get("name") or "").strip().lower()
+            desc = f"{tp} {nm} {lbl.lower()}"
+            if any(k in desc for k in ("otp", "code", "token", "2fa")):
+                continue
+            purpose = ""
+            if tp == "url" or any(k in desc for k in ("website", "homepage", "site_url", "web_url", "blog")):
+                purpose = "project_url"
+            elif tp == "email" or "email" in desc:
+                purpose = "email"
+            elif "user" in desc:
+                purpose = "username"
+            elif any(k in desc for k in ("bio", "about", "summary", "tagline")):
+                purpose = "short_bio"
+            elif any(k in desc for k in ("description", "content", "body", "message")):
+                purpose = "description"
+            elif any(k in desc for k in ("title", "headline", "subject")):
+                purpose = "title"
+            elif any(k in desc for k in ("company", "brand", "name")):
+                purpose = "brand_name"
+            if purpose and sel:
+                hints = field_hints.setdefault(purpose, [])
+                if lbl and f"label:{lbl}" not in hints:
+                    hints.append(f"label:{lbl}")
+                if sel not in hints:
+                    hints.append(sel)
+            if url_clean and not any(k in url_clean.lower() for k in ("/login", "/signin", "/register", "/signup")):
+                profile_or_submit_url = url_clean
+
+    return {
+        "nav_steps": nav_steps[:10],
+        "field_hints": field_hints,
+        "profile_or_submit_url": profile_or_submit_url,
+    }
+
+
+def _pause_for_teach_mode(
+    context: Any,
+    page: Any,
+    task_label: str,
+    reason: str,
+    domain_name: str,
+    platform_family: str,
+    last_auth_url: str,
+    blocked_selectors: Optional[List[str]] = None,
+    playbook_path: str = DEFAULT_PLAYBOOK_PATH,
+    wait_seconds: int = 900,
+) -> tuple[str, Any]:
+    """
+    Strict single-site pause for `--teach` mode: never auto-advances to the next URL.
+    Observes user's manual Chrome clicks & non-secret field mappings and saves them
+    to `site_playbooks.py` when the user clicks 'Agent Resume' or 'Done & Next'.
+    """
+    hint_reason = reason
+    if "consent" in reason.lower() or "terms" in reason.lower():
+        hint_reason = "Tick Terms/Consent checkbox in Chrome, then click Submit or ▶ Agent Resume"
+    console.print(
+        f"[bold cyan]🎓 TEACH MODE PAUSE ({domain_name}):[/bold cyan] {hint_reason}\n"
+        "   Perform the step manually in Chrome, then click [bold]'▶ Agent Resume'[/bold] "
+        "(to let agent continue) or [bold]'✓ Done & Next'[/bold] (when this site is finished)."
+    )
+    accumulated_events: List[Dict[str, Any]] = []
+    seen_event_keys: Set[str] = set()
+    deadline = time.time() + wait_seconds
+    while time.time() < deadline:
+        if page.is_closed():
+            if context.pages:
+                page = context.pages[-1]
+            else:
+                return ("skip", page)
+        try:
+            page.evaluate(TEACH_OBSERVER_JS)
+        except Exception:
+            pass
+        rem = max(1, int(deadline - time.time()))
+        _update_browser_hud(
+            page,
+            f"TEACH MODE • {task_label}",
+            f"{hint_reason[:95]} ({rem}s)",
+            color="#0284c7",
+            show_skip=True,
+            show_teach=True,
+        )
+        try:
+            page.wait_for_timeout(900)
+        except Exception:
+            continue
+        try:
+            state = page.evaluate(
+                """() => ({
+                  teach: window.__lpTeachAction || '',
+                  skip: Boolean(window.__lpSkipTask),
+                  events: JSON.parse(sessionStorage.getItem('__lp_teach_events_v1') || '[]') || []
+                })"""
+            )
+        except Exception:
+            continue
+
+        for ev in (state.get("events") or []):
+            if not isinstance(ev, dict):
+                continue
+            ekey = f"{ev.get('kind')}|{ev.get('selector')}|{ev.get('label')}|{ev.get('url')}"
+            if ekey not in seen_event_keys:
+                seen_event_keys.add(ekey)
+                accumulated_events.append(ev)
+
+        if state.get("skip"):
+            try:
+                page.evaluate("() => { window.__lpSkipTask = false; }")
+            except Exception:
+                pass
+            return ("skip", page)
+
+        teach_act = str(state.get("teach") or "")
+        if teach_act in ("resume", "done"):
+            try:
+                page.evaluate("() => { window.__lpTeachAction = ''; sessionStorage.removeItem('__lp_teach_events_v1'); }")
+            except Exception:
+                pass
+            learned = _extract_safe_teach_learning(accumulated_events)
+            if learned["nav_steps"] or learned["field_hints"] or learned["profile_or_submit_url"] or blocked_selectors:
+                _safe_record_site_playbook(
+                    domain_name,
+                    platform_family=platform_family,
+                    auth_url=last_auth_url or None,
+                    profile_or_submit_url=learned["profile_or_submit_url"] or (page.url if teach_act == "done" else None),
+                    field_hints=learned["field_hints"] or None,
+                    nav_steps=learned["nav_steps"] or None,
+                    blocked_selectors=blocked_selectors or None,
+                    last_status="SUBMITTED" if teach_act == "done" else None,
+                    succeeded=(teach_act == "done"),
+                    playbook_path=playbook_path,
+                )
+                console.print(
+                    f"  [bold green]↳ Learned from manual steps:[/bold green] "
+                    f"{len(learned['nav_steps'])} click(s), {len(learned['field_hints'])} field hint(s) saved to playbook!"
+                )
+            return (teach_act, page)
+    return ("skip", page)
+
+
 def _execute_single_task_playwright(
     context: Any,
     page: Any,
@@ -1171,6 +1476,7 @@ def _execute_single_task_playwright(
     imap_password: str = "",
     prefer_google_oauth: bool = False,
     playbook_path: str = DEFAULT_PLAYBOOK_PATH,
+    teach_mode: bool = False,
 ) -> Any:
     pre_task_pages = set(getattr(context, "pages", []) or [])
     task_id = task["task_id"]
@@ -1186,6 +1492,8 @@ def _execute_single_task_playwright(
             action_url = str(upgraded.get("action_url") or target_url)
 
     playbook = get_site_playbook(domain_name, playbook_path=playbook_path)
+    if is_playbook_stale(playbook):
+        playbook = {k: v for k, v in playbook.items() if k not in ("auth_url", "profile_or_submit_url")}
     effective_kit = dict(project_kit or {})
     auth_email = str(effective_kit.get("contact_email") or "").strip()
     saved_pwd = get_verified_password(domain_name, auth_email, playbook_path=playbook_path)
@@ -1240,6 +1548,7 @@ def _execute_single_task_playwright(
     username_attempt = 0
     form_advanced_after_submit = False
     authenticated_ok = False
+    unverified_auth_transition = False
     placed_project_url = False
     last_validation_err = ""
     pending_auth_switch = ""
@@ -1248,8 +1557,26 @@ def _execute_single_task_playwright(
     platform_family = str(playbook.get("platform_family") or "generic")
     last_auth_url = ""
     last_backlink_url = ""
+    oauth_opener_page = None
+    failed_selectors_this_task: List[str] = []
 
-    for step_num in range(1, 17):
+    step_num = 0
+    max_steps = 28 if teach_mode else 16
+    while step_num < max_steps:
+        step_num += 1
+        if page.is_closed():
+            if oauth_opener_page is not None and not oauth_opener_page.is_closed():
+                page = oauth_opener_page
+                oauth_opener_page = None
+            elif context.pages:
+                page = context.pages[-1]
+            else:
+                page = context.new_page()
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
+            page.wait_for_timeout(1500)
         try:
             page.evaluate(COOKIE_DISMISS_JS)
         except Exception:
@@ -1257,12 +1584,16 @@ def _execute_single_task_playwright(
 
         _update_browser_hud(page, task_label, f"Step {step_num}/16 ({sub_type}) — Checking auth & forms...")
         snapshot = _wait_for_spa_hydration(page, max_wait_ms=3800 if step_num <= 2 else 2200)
+        if step_num == 1:
+            cls_detail = classify_auth_screen_detailed(snapshot, page_url=page.url, http_status=nav_status)
+            if cls_detail["tier"] == "medium" and not cls_detail["requires_human"]:
+                snapshot = _wait_for_spa_hydration(page, max_wait_ms=1400)
         title_now = snapshot.get("page_title") or ""
         val_errors = snapshot.get("validation_errors") or []
         vis_low = str(snapshot.get("visible_text_sample") or "").lower()
         err_blob = (" ".join(val_errors) + " " + vis_low[:1200]).lower()
 
-        if val_errors:
+        if val_errors and "accounts.google.com" not in (page.url or "").lower():
             last_validation_err = val_errors[0]
 
         # Detect email verification link sent screen (even if Resend/Change-Email inputs are present)
@@ -1305,13 +1636,14 @@ def _execute_single_task_playwright(
             return _close_extra_tabs(context, page, pre_task_pages)
 
         allow_oauth_consent = bool(prefer_google_oauth and effective_kit.get("permit_google_oauth", True))
+        expected_project_email = str(effective_kit.get("contact_email") or "").strip()
         gate = detect_human_verification_gate(
             "",
             page.url,
             title_now,
             dom_snapshot=snapshot,
             allow_oauth_consent=allow_oauth_consent,
-            expected_email=email_used,
+            expected_email=expected_project_email,
         )
         defer_inline_captcha_until_filled = False
         if gate["gated"] and gate.get("gate_type") == "CAPTCHA":
@@ -1356,6 +1688,14 @@ def _execute_single_task_playwright(
                 auth_email=auth_email,
                 imap_password=imap_password,
             )
+            record_auth_attempt(
+                domain_name,
+                gate.get("gate_type") or "GATE",
+                outcome.upper(),
+                human_handoff=True,
+                recovered=(outcome == "cleared"),
+                playbook_path=playbook_path,
+            )
             if outcome == "defer":
                 console.print(f"[yellow]⏭ Deferred #{task.get('order_index')} ({gate['reason']}) -> advancing to next URL[/yellow]")
                 return _close_extra_tabs(context, page, pre_task_pages)
@@ -1368,7 +1708,9 @@ def _execute_single_task_playwright(
             # Manual gate was completed: reset form retry counters only on first clearance to avoid infinite CAPTCHA loops
             if captcha_gate_hits <= 1:
                 submitted_form_attempts.clear()
-            form_advanced_after_submit = True
+            nav_status = 200
+            if gate.get("gate_type") in ("OTP_OR_EMAIL_VERIFY", "SSO_LOGIN_WALL") or submitted_form_attempts:
+                form_advanced_after_submit = True
             snapshot = _wait_for_spa_hydration(page, max_wait_ms=2200)
             title_now = snapshot.get("page_title") or ""
             vis_low = str(snapshot.get("visible_text_sample") or "").lower()
@@ -1382,7 +1724,7 @@ def _execute_single_task_playwright(
             if not authenticated_ok:
                 authenticated_ok = True
                 console.print(f"  [bold green]↳ Step {step_num}: Auth Succeeded (Logged In | {platform_family})[/bold green] on {page.url}")
-                record_site_playbook(
+                _safe_record_site_playbook(
                     domain_name,
                     platform_family=platform_family,
                     auth_url=last_auth_url or None,
@@ -1425,6 +1767,7 @@ def _execute_single_task_playwright(
             force_auth_switch=pending_auth_switch,
             prefer_google_oauth=prefer_google_oauth,
             http_status=nav_status,
+            learned_playbook=playbook,
         )
         pending_auth_switch = ""
         mode = plan.get("mode")
@@ -1432,7 +1775,32 @@ def _execute_single_task_playwright(
         if auth_screen in ("LOGIN", "SIGNUP", "AUTH_EMAIL_STEP"):
             last_auth_url = page.url
 
+        allow_check = validate_planned_action(plan, page.url, allow_oauth=allow_oauth_consent)
+        if not allow_check["valid"]:
+            _safe_api_update(
+                api, campaign_id, task_id,
+                status="NEEDS_USER_ACTION",
+                submitted_backlink_url=page.url,
+                notes=f"Blocked unsafe planner action: {allow_check['reason']}",
+                log_line=f"Blocked action ({allow_check['reason']})",
+            )
+            return _close_extra_tabs(context, page, pre_task_pages)
+
         if mode in ("STOP_AUTH_STATE", "NEEDS_USER_CONSENT", "NEEDS_USER_REVIEW", "NEEDS_USER_CREDENTIALS"):
+            if teach_mode:
+                t_act, page = _pause_for_teach_mode(
+                    context, page, task_label, plan.get("reason") or f"Paused at {auth_screen}",
+                    domain_name, platform_family, last_auth_url, failed_selectors_this_task, playbook_path=playbook_path,
+                )
+                if t_act == "resume":
+                    playbook = get_site_playbook(domain_name, playbook_path=playbook_path)
+                    submitted_form_attempts.clear()
+                    continue
+                if t_act == "done":
+                    _safe_api_update(api, campaign_id, task_id, status="SUBMITTED", submitted_backlink_url=page.url, notes="Completed in Teach Mode", log_line=f"Teach mode completed on {page.url}")
+                    return _close_extra_tabs(context, page, pre_task_pages)
+                _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped in Teach Mode", log_line="Skipped by user in Teach Mode")
+                return _close_extra_tabs(context, page, pre_task_pages)
             _safe_api_update(
                 api, campaign_id, task_id,
                 status="NEEDS_USER_ACTION",
@@ -1444,6 +1812,20 @@ def _execute_single_task_playwright(
             return _close_extra_tabs(context, page, pre_task_pages)
 
         if mode == "NEEDS_USER_FILE":
+            if teach_mode:
+                t_act, page = _pause_for_teach_mode(
+                    context, page, task_label, plan.get("reason") or "Media upload required",
+                    domain_name, platform_family, last_auth_url, failed_selectors_this_task, playbook_path=playbook_path,
+                )
+                if t_act == "resume":
+                    playbook = get_site_playbook(domain_name, playbook_path=playbook_path)
+                    submitted_form_attempts.clear()
+                    continue
+                if t_act == "done":
+                    _safe_api_update(api, campaign_id, task_id, status="SUBMITTED", submitted_backlink_url=page.url, notes="Completed in Teach Mode", log_line=f"Teach mode completed on {page.url}")
+                    return _close_extra_tabs(context, page, pre_task_pages)
+                _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped in Teach Mode", log_line="Skipped by user in Teach Mode")
+                return _close_extra_tabs(context, page, pre_task_pages)
             _safe_api_update(
                 api, campaign_id, task_id,
                 status="NEEDS_USER_ACTION",
@@ -1470,23 +1852,45 @@ def _execute_single_task_playwright(
             if nav_sel:
                 try:
                     _highlight_element(page, nav_sel)
-                    page.locator(nav_sel).first.click(timeout=4500)
+                    loc = page.locator(nav_sel).first
+                    loc.scroll_into_view_if_needed(timeout=2000)
+                    loc.click(timeout=4500)
                     clicked_ok = True
                 except Exception:
-                    clicked_ok = False
+                    try:
+                        page.locator(nav_sel).first.click(force=True, timeout=2500)
+                        clicked_ok = True
+                    except Exception:
+                        clicked_ok = False
             if not clicked_ok and nav_href:
                 abs_target = urljoin(page.url, nav_href)
                 clicked_ok = _navigate_resilient(page, abs_target, "")
             if clicked_ok:
-                page.wait_for_timeout(3000 if "GOOGLE_OAUTH" in auth_screen else 2000)
-                if len(context.pages) > prev_pages_len:
+                try:
+                    page.wait_for_timeout(3000 if "GOOGLE_OAUTH" in auth_screen else 2000)
+                except Exception:
+                    # Popup windows (e.g. Google OAuth consent) often self-close right after click
+                    pass
+                if page.is_closed():
+                    if oauth_opener_page is not None and not oauth_opener_page.is_closed():
+                        page = oauth_opener_page
+                        oauth_opener_page = None
+                    elif context.pages:
+                        page = context.pages[-1]
+                    try:
+                        page.bring_to_front()
+                        page.wait_for_timeout(2200)
+                    except Exception:
+                        pass
+                elif len(context.pages) > prev_pages_len:
+                    oauth_opener_page = page
                     page = context.pages[-1]
                     try:
                         page.bring_to_front()
+                        page.wait_for_timeout(1500)
                     except Exception:
                         pass
-                    page.wait_for_timeout(1500)
-                if "#google_vignette" in page.url and nav_href:
+                if not page.is_closed() and "#google_vignette" in page.url and nav_href:
                     # Google Vignette ad overlay intercepted the click — dismiss & open real href directly
                     try:
                         page.keyboard.press("Escape")
@@ -1495,6 +1899,8 @@ def _execute_single_task_playwright(
                         pass
                     _navigate_resilient(page, urljoin(page.url.split("#")[0], nav_href), "")
                 continue
+            if nav_sel:
+                failed_selectors_this_task.append(nav_sel)
             break
 
         if mode == "FILL_AND_SUBMIT":
@@ -1516,6 +1922,20 @@ def _execute_single_task_playwright(
                     username_attempt += 1
                 else:
                     reason_msg = f"{auth_screen} rejected: {last_validation_err}" if last_validation_err else f"{auth_screen} form stayed on page (invalid credentials, hidden captcha, or manual verification required)"
+                    if teach_mode:
+                        t_act, page = _pause_for_teach_mode(
+                            context, page, task_label, reason_msg,
+                            domain_name, platform_family, last_auth_url, failed_selectors_this_task, playbook_path=playbook_path,
+                        )
+                        if t_act == "resume":
+                            playbook = get_site_playbook(domain_name, playbook_path=playbook_path)
+                            submitted_form_attempts.clear()
+                            continue
+                        if t_act == "done":
+                            _safe_api_update(api, campaign_id, task_id, status="SUBMITTED", submitted_backlink_url=page.url, notes="Completed in Teach Mode", log_line=f"Teach mode completed on {page.url}")
+                            return _close_extra_tabs(context, page, pre_task_pages)
+                        _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped in Teach Mode", log_line="Skipped by user in Teach Mode")
+                        return _close_extra_tabs(context, page, pre_task_pages)
                     _safe_api_update(
                         api, campaign_id, task_id,
                         status="NEEDS_USER_ACTION",
@@ -1614,6 +2034,21 @@ def _execute_single_task_playwright(
                         break
 
             if not filled_purposes:
+                if teach_mode:
+                    t_act, page = _pause_for_teach_mode(
+                        context, page, task_label,
+                        f"Could not fill form fields on {page.url}",
+                        domain_name, platform_family, last_auth_url, failed_selectors_this_task, playbook_path=playbook_path,
+                    )
+                    if t_act == "resume":
+                        playbook = get_site_playbook(domain_name, playbook_path=playbook_path)
+                        submitted_form_attempts.clear()
+                        continue
+                    if t_act == "done":
+                        _safe_api_update(api, campaign_id, task_id, status="SUBMITTED", submitted_backlink_url=page.url, notes="Completed in Teach Mode", log_line=f"Teach mode completed on {page.url}")
+                        return _close_extra_tabs(context, page, pre_task_pages)
+                    _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped in Teach Mode", log_line="Skipped by user in Teach Mode")
+                    return _close_extra_tabs(context, page, pre_task_pages)
                 break
 
             console.print(f"  [green]↳ Step {step_num} [{auth_screen}]:[/green] Filled [bold]{', '.join(filled_purposes)}[/bold]")
@@ -1732,6 +2167,8 @@ def _execute_single_task_playwright(
                 switched_auth_count += 1
                 continue
             if act_code == "PAUSE_WRONG_PASSWORD":
+                record_playbook_failure(domain_name, reason=err_action["reason"], playbook_path=playbook_path)
+                record_auth_attempt(domain_name, auth_screen, "FAILED", playbook_path=playbook_path)
                 _safe_api_update(
                     api, campaign_id, task_id,
                     status="NEEDS_USER_ACTION",
@@ -1753,16 +2190,25 @@ def _execute_single_task_playwright(
                     after_snap.get("page_title") or "",
                     dom_snapshot=after_snap,
                     allow_oauth_consent=allow_oauth_consent,
-                    expected_email=email_used,
+                    expected_email=expected_project_email,
                 )
                 if not (sso_check["gated"] and sso_check.get("gate_type") == "SSO_LOGIN_WALL"):
                     form_advanced_after_submit = True
                     if auth_screen in ("LOGIN", "SIGNUP"):
-                        outcome_info = verify_login_outcome(url_before, page.url, snapshot, after_snap, http_status=nav_status)
+                        outcome_info = verify_login_outcome(
+                            url_before,
+                            page.url,
+                            snapshot,
+                            after_snap,
+                            http_status=nav_status,
+                            expected_email=expected_project_email,
+                            expected_username=str(effective_kit.get("username") or "").strip(),
+                        )
                         if outcome_info["outcome"] == "AUTHENTICATED":
                             if not authenticated_ok:
                                 authenticated_ok = True
-                                record_site_playbook(
+                                record_auth_attempt(domain_name, auth_screen, "AUTHENTICATED", playbook_path=playbook_path)
+                                _safe_record_site_playbook(
                                     domain_name,
                                     platform_family=platform_family,
                                     auth_url=last_auth_url or None,
@@ -1771,15 +2217,24 @@ def _execute_single_task_playwright(
                                     playbook_path=playbook_path,
                                 )
                         elif outcome_info["outcome"] == "UNCERTAIN":
-                            _safe_api_update(
-                                api, campaign_id, task_id,
-                                status="NEEDS_USER_ACTION",
-                                submitted_backlink_url=page.url,
-                                notes=f"Uncertain auth outcome: {outcome_info['reason']}",
-                                log_line=f"Paused on UNCERTAIN auth outcome: {outcome_info['reason']}",
-                            )
-                            console.print(f"[yellow]⏭ Uncertain auth outcome #{task.get('order_index')} ({outcome_info['reason']}) -> next URL[/yellow]")
-                            return _close_extra_tabs(context, page, pre_task_pages)
+                            after_screen_u = classify_auth_screen(after_snap, page_url=page.url, http_status=nav_status)
+                            after_has_pwd = any(str(f.get("type") or "").lower() == "password" for f in (after_snap.get("fields") or []))
+                            if (
+                                after_screen_u not in ("MFA_OTP", "EMAIL_VERIFICATION", "PASSWORD_RESET", "ACCESS_DENIED", "RATE_LIMITED")
+                                and (url_changed or not after_has_pwd)
+                            ):
+                                unverified_auth_transition = True
+                                console.print(f"  [dim]↳ Auth outcome unverified on {page.url} — checking page for profile/submission forms...[/dim]")
+                            else:
+                                _safe_api_update(
+                                    api, campaign_id, task_id,
+                                    status="NEEDS_USER_ACTION",
+                                    submitted_backlink_url=page.url,
+                                    notes=f"Uncertain auth outcome: {outcome_info['reason']}",
+                                    log_line=f"Paused on UNCERTAIN auth outcome: {outcome_info['reason']}",
+                                )
+                                console.print(f"[yellow]⏭ Uncertain auth outcome #{task.get('order_index')} ({outcome_info['reason']}) -> next URL[/yellow]")
+                                return _close_extra_tabs(context, page, pre_task_pages)
                     elif is_logged_in_screen(after_snap, page_url=page.url):
                         authenticated_ok = True
 
@@ -1823,7 +2278,7 @@ def _execute_single_task_playwright(
                     notes="Form submitted with target website URL (pending moderation or profile review)",
                     log_line=f"Submitted {sub_type} form with target URL at {page.url}",
                 )
-                record_site_playbook(
+                _safe_record_site_playbook(
                     domain_name,
                     platform_family=platform_family,
                     auth_url=last_auth_url or None,
@@ -1840,7 +2295,7 @@ def _execute_single_task_playwright(
             continue
 
         # Phase-2 Post-Auth Navigation: Logged in, but no profile/submit form found yet -> probe dashboard/profile URLs!
-        if mode == "NO_ACTION" and authenticated_ok and not placed_project_url:
+        if mode == "NO_ACTION" and (authenticated_ok or unverified_auth_transition) and not placed_project_url:
             post_url = _probe_post_auth_dashboard_url(
                 context,
                 page.url,
@@ -1862,6 +2317,22 @@ def _execute_single_task_playwright(
                 _safe_api_update(api, campaign_id, task_id, status="RUNNING", log_line=f"Probed direct auth URL: {probed_url}")
                 if _navigate_resilient(page, probed_url, ""):
                     continue
+
+        if teach_mode:
+            t_act, page = _pause_for_teach_mode(
+                context, page, task_label,
+                f"Agent stopped at {page.url} ({last_validation_err or 'needs manual step'})",
+                domain_name, platform_family, last_auth_url, failed_selectors_this_task, playbook_path=playbook_path,
+            )
+            if t_act == "resume":
+                playbook = get_site_playbook(domain_name, playbook_path=playbook_path)
+                submitted_form_attempts.clear()
+                continue
+            if t_act == "done":
+                _safe_api_update(api, campaign_id, task_id, status="SUBMITTED", submitted_backlink_url=page.url, notes="Completed in Teach Mode", log_line=f"Teach mode completed on {page.url}")
+                return _close_extra_tabs(context, page, pre_task_pages)
+            _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped in Teach Mode", log_line="Skipped by user in Teach Mode")
+            return _close_extra_tabs(context, page, pre_task_pages)
 
         break
 
@@ -1885,6 +2356,16 @@ def _execute_single_task_playwright(
             log_line=note_txt,
         )
         console.print(f"[yellow]⏭ Logged In Only #{task.get('order_index')} ({note_txt[:95]}) -> next URL[/yellow]")
+    elif unverified_auth_transition:
+        note_txt = f"Uncertain auth outcome on {page.url} (no profile/backlink form found)"
+        _safe_api_update(
+            api, campaign_id, task_id,
+            status="NEEDS_USER_ACTION",
+            submitted_backlink_url=page.url,
+            notes=note_txt,
+            log_line=note_txt,
+        )
+        console.print(f"[yellow]⏭ Uncertain auth outcome #{task.get('order_index')} ({note_txt[:95]}) -> next URL[/yellow]")
     elif form_advanced_after_submit:
         note_txt = f"Auth step reached {page.url} (password/OTP/profile placement incomplete — review in Chrome)"
         _safe_api_update(
@@ -2001,6 +2482,8 @@ def run_test_auth_single_url(
     google_oauth: Optional[bool] = None,
     profile_dir: str = "./data/agent_browser_profile",
     isolated_profile: bool = True,
+    teach_mode: bool = False,
+    accept_terms: bool = False,
 ) -> None:
     """Dedicated single-site Login & Signup trainer/verifier (`./dataengine agent test-auth`)."""
     pw_sync_mod = importlib.import_module("playwright.sync_api")
@@ -2105,6 +2588,8 @@ def run_local_browser_agent(
     google_oauth: Optional[bool] = None,
     profile_dir: str = "./data/agent_browser_profile",
     isolated_profile: bool = True,
+    teach_mode: bool = False,
+    accept_terms: bool = False,
 ) -> None:
     """Entry point for `./dataengine agent run`."""
     worker_id = f"desktop-{os.uname().nodename if hasattr(os, 'uname') else 'local'}"
@@ -2228,6 +2713,8 @@ def run_local_browser_agent(
                         email_override=email,
                         password_override=password,
                     )
+                    if accept_terms:
+                        merged_kit["authorize_terms_consent"] = True
                     page = _execute_single_task_playwright(
                         context=context,
                         page=page,
@@ -2240,6 +2727,7 @@ def run_local_browser_agent(
                         confirm_before_submit=confirm_before_submit,
                         imap_password=imap_password,
                         prefer_google_oauth=use_google_oauth,
+                        teach_mode=teach_mode,
                     )
                     current_task_id = None
                     time.sleep(0.6)

@@ -234,6 +234,7 @@ PROFILE_BIO_NAV_CTAS: tuple[str, ...] = (
     "account details",
     "personal details",
     "edit profile",
+    "edit account",
     "profile settings",
     "account settings",
     "public profile",
@@ -244,19 +245,28 @@ PROFILE_BIO_NAV_CTAS: tuple[str, ...] = (
     "post an ad",
     "post ad",
     "add listing",
+    "create listing",
+    "submit listing",
+    "add business",
     "add website",
+    "submit site",
+    "submit url",
     "add link",
     "new link",
     "new story",
     "write a story",
+    "new article",
+    "write article",
+    "submit article",
+    "submit post",
     "create post",
     "new post",
-    "submit article",
     "signature",
     "my profile",
     "view profile",
     "settings",
     "write",
+    "dashboard",
 )
 
 LOGGED_IN_NAV_MARKERS: tuple[str, ...] = (
@@ -668,6 +678,125 @@ def classify_auth_screen(dom_snapshot: Dict[str, Any], page_url: str = "", http_
     return "LANDING"
 
 
+def classify_auth_screen_detailed(
+    dom_snapshot: Dict[str, Any],
+    page_url: str = "",
+    http_status: int = 200,
+) -> Dict[str, Any]:
+    """
+    Constrained auth-flow classifier returning structured JSON with:
+      flow, confidence (0.0-1.0), tier ('high'|'medium'|'low'),
+      evidence, requires_human, and unknowns.
+    """
+    flow = classify_auth_screen(dom_snapshot, page_url=page_url, http_status=http_status)
+    fields = dom_snapshot.get("fields") or []
+    buttons = dom_snapshot.get("buttons") or []
+    links = dom_snapshot.get("links") or []
+    url_low = (page_url or "").lower()
+    title_low = str(dom_snapshot.get("page_title") or "").lower()
+    h1_low = str(dom_snapshot.get("h1") or "").lower()
+    vis_low = str(dom_snapshot.get("visible_text_sample") or "").lower()
+
+    evidence: List[str] = []
+    unknowns: List[str] = []
+    confidence = 0.65
+
+    pwd_fields = [f for f in fields if str(f.get("type") or "").lower() == "password" or "password" in _field_descriptor(f)]
+    email_fields = [f for f in fields if str(f.get("type") or "").lower() == "email" or "email" in _field_descriptor(f)]
+    nav_items = [str(x.get("text") or "").lower().strip() for x in (buttons + links)]
+
+    if flow in ("RATE_LIMITED", "ACCESS_DENIED", "MFA_OTP", "UNSUPPORTED_AUTH", "EMAIL_VERIFICATION", "PASSWORD_RESET"):
+        confidence = 0.94 if http_status in (403, 429) or dom_snapshot.get("has_otp_inputs") else 0.88
+        evidence.append(f"detected_{flow.lower()}")
+        requires_human = True
+    elif flow == "LOGGED_IN":
+        requires_human = False
+        score = 0.60
+        if any(tok in item for item in nav_items for tok in ("log out", "logout", "sign out", "signout")):
+            score += 0.25
+            evidence.append("logout_control_visible")
+        if any(p in url_low for p in ("/dashboard", "/account", "/profile", "/settings", "/wp-admin", "/my-account")):
+            score += 0.10
+            evidence.append("authenticated_url_path")
+        if not pwd_fields:
+            score += 0.05
+            evidence.append("no_password_form")
+        confidence = min(0.98, round(score, 2))
+    elif flow == "LOGIN":
+        requires_human = False
+        score = 0.55
+        if pwd_fields:
+            score += 0.15
+            evidence.append("visible_password_input")
+        if email_fields:
+            score += 0.10
+            evidence.append("visible_email_or_username_input")
+        if any(k in url_low for k in ("/login", "/signin", "/sign-in")):
+            score += 0.12
+            evidence.append("explicit_login_url")
+        if any(k in f"{title_low} {h1_low}" for k in ("login", "log in", "sign in")):
+            score += 0.05
+            evidence.append("login_heading")
+        if len(pwd_fields) >= 2:
+            score -= 0.18
+            unknowns.append("multiple_password_fields_on_login_route")
+        confidence = max(0.35, min(0.96, round(score, 2)))
+    elif flow == "SIGNUP":
+        requires_human = False
+        score = 0.55
+        if len(pwd_fields) >= 2 or any("new-password" in str(f.get("autocomplete") or "").lower() for f in fields):
+            score += 0.20
+            evidence.append("signup_password_structure")
+        elif pwd_fields:
+            score += 0.10
+            evidence.append("visible_password_input")
+        if email_fields:
+            score += 0.10
+            evidence.append("visible_email_input")
+        if any(k in url_low for k in ("/register", "/signup", "/sign-up", "registration")):
+            score += 0.12
+            evidence.append("explicit_signup_url")
+        if not any(str(b.get("type") or "").lower() == "submit" or any(k in str(b.get("text") or "").lower() for k in ("register", "sign up", "create")) for b in buttons):
+            score -= 0.12
+            unknowns.append("no_clear_signup_submit_button")
+        confidence = max(0.35, min(0.96, round(score, 2)))
+    elif flow == "AUTH_EMAIL_STEP":
+        requires_human = False
+        confidence = 0.82 if email_fields else 0.65
+        if email_fields:
+            evidence.append("email_only_step")
+    elif flow == "SUBMISSION_FORM":
+        requires_human = False
+        confidence = 0.86 if fields else 0.60
+        if fields:
+            evidence.append("submission_form_fields_present")
+    else:
+        requires_human = False
+        if not fields and not buttons and not links:
+            confidence = 0.45
+            unknowns.append("empty_dom_snapshot")
+        elif any(k in url_low for k in ("/login", "/signin", "/register", "/signup")) and not fields:
+            confidence = 0.60
+            unknowns.append("auth_route_without_visible_inputs")
+        else:
+            confidence = 0.78
+            evidence.append("landing_navigation_page")
+
+    if any(tok in vis_low[:500] for tok in ("just a moment", "security verification")) and not requires_human:
+        confidence = min(confidence, 0.50)
+        unknowns.append("possible_interstitial_text")
+
+    tier = "high" if confidence >= 0.80 else ("medium" if confidence >= 0.55 else "low")
+    return {
+        "flow": flow,
+        "confidence": confidence,
+        "tier": tier,
+        "evidence": evidence,
+        "requires_human": requires_human,
+        "unknowns": unknowns,
+    }
+
+
 def is_logged_in_screen(dom_snapshot: Dict[str, Any], page_url: str = "") -> bool:
     return classify_auth_screen(dom_snapshot, page_url=page_url) == "LOGGED_IN"
 
@@ -745,11 +874,14 @@ def verify_login_outcome(
     before_snap: Dict[str, Any],
     after_snap: Dict[str, Any],
     http_status: int = 200,
+    expected_email: str = "",
+    expected_username: str = "",
 ) -> Dict[str, Any]:
     """
     Multi-signal login outcome verification.
     Never declares AUTHENTICATED solely because a password field disappeared or
-    hidden/script text matched; returns AUTHENTICATED, FAILED, or UNCERTAIN.
+    hidden/script text matched; verifies expected account identity when visible;
+    returns AUTHENTICATED, FAILED, or UNCERTAIN.
     """
     after_vis = str(after_snap.get("visible_text_sample") or "").lower()
     after_errs = [str(e) for e in (after_snap.get("validation_errors") or []) if str(e).strip()]
@@ -784,10 +916,31 @@ def verify_login_outcome(
     if any(tok in item for item in nav_items for tok in ("log out", "logout", "sign out", "signout")):
         signals.append("logout_control_visible")
 
-    if "logged_in_nav" in signals and ("logout_control_visible" in signals or "url_transition" in signals or "login_form_disappeared" in signals):
+    em_low = str(expected_email or "").strip().lower()
+    un_low = str(expected_username or "").strip().lower()
+    nav_and_vis = (" ".join(nav_items) + " " + after_vis[:1500]).lower()
+    if em_low or un_low:
+        identity_matched = (bool(em_low) and em_low in nav_and_vis) or (bool(un_low) and len(un_low) >= 3 and un_low in nav_and_vis)
+        if identity_matched:
+            signals.append("account_identity_matched")
+        elif em_low:
+            nav_emails = [
+                tok
+                for item in nav_items
+                for tok in re.findall(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}", item)
+            ]
+            if nav_emails and em_low not in nav_emails:
+                signals.append("account_identity_mismatch")
+                return {
+                    "outcome": "UNCERTAIN",
+                    "reason": "Authenticated account identity does not match expected project email",
+                    "signals": signals,
+                }
+
+    if "logged_in_nav" in signals and ("logout_control_visible" in signals or "url_transition" in signals or "login_form_disappeared" in signals or "account_identity_matched" in signals):
         return {"outcome": "AUTHENTICATED", "reason": "Multi-signal auth verified", "signals": signals}
 
-    if len(signals) >= 2 and "logout_control_visible" in signals:
+    if len(signals) >= 2 and ("logout_control_visible" in signals or "account_identity_matched" in signals):
         return {"outcome": "AUTHENTICATED", "reason": "Multi-signal auth verified", "signals": signals}
 
     if after_errs or has_pwd_now:
@@ -1124,15 +1277,23 @@ def plan_form_actions(
     force_auth_switch: str = "",
     prefer_google_oauth: bool = False,
     http_status: int = 200,
+    learned_playbook: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Form-scoped planner prioritizing accurate Login & Signup using user's provided
     Email & Password (or explicitly permitted Google OAuth), then profile/bio/backlink submission.
     """
     clicked_sigs = clicked_signatures or set()
+    blocked_sels = {str(s).strip() for s in ((learned_playbook or {}).get("blocked_selectors") or []) if str(s).strip()}
     fields: List[Dict[str, Any]] = dom_snapshot.get("fields") or []
-    buttons: List[Dict[str, Any]] = dom_snapshot.get("buttons") or []
-    links: List[Dict[str, Any]] = dom_snapshot.get("links") or []
+    buttons: List[Dict[str, Any]] = [
+        b for b in (dom_snapshot.get("buttons") or [])
+        if str(b.get("selector") or "").strip() not in blocked_sels
+    ]
+    links: List[Dict[str, Any]] = [
+        l for l in (dom_snapshot.get("links") or [])
+        if str(l.get("selector") or "").strip() not in blocked_sels
+    ]
     page_title = str(dom_snapshot.get("page_title") or "")
     page_h1 = str(dom_snapshot.get("h1") or "")
     url_low = (page_url or "").lower()
@@ -1142,6 +1303,27 @@ def plan_form_actions(
     # Auto-handle Google OAuth Account Chooser & Consent screens ONLY when explicitly permitted for this site
     if google_oauth_permitted and "accounts.google.com" in url_low and not any(str(f.get("type") or "").lower() == "password" for f in fields):
         em_low = email.lower()
+        vis_sample_low = str(dom_snapshot.get("visible_text_sample") or "").lower()
+        # If a Consent / "You're signing back in" screen already has Continue/Allow/Confirm AND our project email
+        # is selected (or no email-chooser cards are shown), click Continue/Allow/Confirm FIRST instead of clicking
+        # the already-selected email dropdown pill.
+        has_expected_or_no_other_email = (not em_low) or (em_low in vis_sample_low) or any(
+            em_low in str(el.get("text") or "").lower() for el in (buttons + links)
+        )
+        if has_expected_or_no_other_email:
+            for b in buttons:
+                btxt = str(b.get("text") or "").strip()
+                bsel = str(b.get("selector") or "").strip()
+                sig = f"btn:{btxt.lower()[:40]}"
+                if bsel and btxt.lower() in ("continue", "allow", "confirm") and sig not in clicked_sigs:
+                    return {
+                        "mode": "CLICK_ELEMENT",
+                        "auth_screen": "GOOGLE_OAUTH_CONSENT",
+                        "fills": [],
+                        "target": {"kind": "button", "selector": bsel, "sig": sig, "label": btxt, "href": ""},
+                        "nav_selector": bsel,
+                        "nav_href": "",
+                    }
         for el_kind, elems in (("button", buttons), ("link", links)):
             for el in elems:
                 txt = str(el.get("text") or "").strip()
@@ -1159,19 +1341,6 @@ def plan_form_actions(
                         "nav_selector": sel,
                         "nav_href": href,
                     }
-        for b in buttons:
-            btxt = str(b.get("text") or "").strip()
-            bsel = str(b.get("selector") or "").strip()
-            sig = f"btn:{btxt.lower()[:40]}"
-            if bsel and btxt.lower() in ("continue", "allow", "confirm") and sig not in clicked_sigs:
-                return {
-                    "mode": "CLICK_ELEMENT",
-                    "auth_screen": "GOOGLE_OAUTH_CONSENT",
-                    "fills": [],
-                    "target": {"kind": "button", "selector": bsel, "sig": sig, "label": btxt, "href": ""},
-                    "nav_selector": bsel,
-                    "nav_href": "",
-                }
 
     # Only prefer Google OAuth when explicitly enabled and permitted for this site
     if google_oauth_permitted and not already_registered and not any("google" in s.lower() for s in clicked_sigs):
@@ -1352,6 +1521,8 @@ def plan_form_actions(
         if ftype == "checkbox" or str(f.get("role") or "").lower() == "checkbox":
             if auth_screen == "LOGIN":
                 continue
+            if bool(f.get("checked")):
+                continue
             is_marketing = any(m in desc for m in ("newsletter", "marketing", "promotional", "offers", "updates", "digest"))
             is_terms = any(k in desc for k in ("terms", "agree", "accept", "policy", "privacy", "guidelines", "rules", "18"))
             if is_marketing:
@@ -1394,6 +1565,32 @@ def plan_form_actions(
             elif bool(f.get("required")):
                 missing_required_fields.append(desc[:40] or selector)
             continue
+
+        # Replay learned `field_hints` from `--teach` playbook for unfamiliar/custom field names
+        learned_hints = (learned_playbook or {}).get("field_hints") or {}
+        if learned_hints and ftype not in ("password", "hidden") and auth_screen != "LOGIN":
+            hint_values = {
+                "project_url": proj_url,
+                "email": email,
+                "username": username,
+                "brand_name": brand,
+                "short_bio": f"{short_bio} {proj_url}".strip()[:180] if (short_bio or proj_url) else "",
+                "description": f"{long_desc}\nWebsite: {proj_url}".strip()[:580] if (long_desc or proj_url) else "",
+                "title": (f"{brand} — {keywords[0]}" if keywords else brand)[:75] if brand else "",
+            }
+            lbl_raw = str(f.get("label") or f.get("aria_label") or "").strip()
+            matched_hint_purpose = ""
+            for h_purpose, h_sels in learned_hints.items():
+                if not isinstance(h_sels, list) or not hint_values.get(h_purpose):
+                    continue
+                if selector in h_sels or (lbl_raw and f"label:{lbl_raw}" in h_sels):
+                    matched_hint_purpose = h_purpose
+                    break
+            if matched_hint_purpose:
+                val = hint_values[matched_hint_purpose]
+                act_kind = "fill_rich" if tag == "contenteditable" else ("noop_already_filled" if cur_val == val else "fill")
+                fills.append({"selector": selector, "action": act_kind, "value": val, "purpose": matched_hint_purpose})
+                continue
 
         # 1. Password & Confirm-Password (`current-password`, `new-password`, `passconf`, `repassword`)
         if ftype == "password" or any(k in desc for k in ("password", "passwd", "passconf", "repass", "conf_pass", "pwd2")):
@@ -1584,6 +1781,30 @@ def plan_form_actions(
             "requires_manual_file": requires_manual_file,
         }
 
+    # Replay learned manual navigation steps from --teach playbook when matching controls are visible
+    for step in ((learned_playbook or {}).get("nav_steps") or []):
+        if not isinstance(step, dict):
+            continue
+        st_sel = str(step.get("selector") or "").strip()
+        st_lbl = str(step.get("label") or "").strip().lower()
+        for el_kind, arr in (("button", buttons), ("link", links)):
+            for el in arr:
+                esel = str(el.get("selector") or "").strip()
+                etxt = str(el.get("text") or "").strip()
+                ehref = str(el.get("href") or "").strip()
+                sig = f"teach:{esel or etxt[:40].lower()}"
+                if sig in clicked_sigs:
+                    continue
+                if (st_sel and esel == st_sel) or (st_lbl and etxt and st_lbl == etxt.lower()):
+                    return {
+                        "mode": "CLICK_LINK" if el_kind == "link" else "CLICK_ELEMENT",
+                        "auth_screen": auth_screen,
+                        "fills": [],
+                        "target": {"kind": el_kind, "selector": esel, "sig": sig, "label": etxt or st_lbl, "href": ehref},
+                        "nav_selector": esel,
+                        "nav_href": ehref,
+                    }
+
     # Post-auth navigation: look for Edit Profile / Add Website / City selector / Skip onboarding
     if already_registered or auth_screen == "LOGGED_IN":
         if any(tok in (page_url or "").lower() for tok in ("selectcity", "choose-city", "select-location", "choose_city")):
@@ -1618,10 +1839,17 @@ def plan_form_actions(
                 "nav_href": skip_cta["href"],
             }
 
-    target_keywords = NAV_CTA_KEYWORDS_BY_TYPE.get(submission_type) or FALLBACK_AUTH_CTAS
-    cta = _pick_cta_element(buttons, links, target_keywords, clicked_sigs)
-    if not cta and target_keywords is not FALLBACK_AUTH_CTAS:
-        cta = _pick_cta_element(buttons, links, FALLBACK_AUTH_CTAS, clicked_sigs)
+    _AUTH_ONLY_CTAS = {"create account", "sign up", "register", "sign in", "log in", "login", "join", "get started"}
+    raw_keywords = NAV_CTA_KEYWORDS_BY_TYPE.get(submission_type) or FALLBACK_AUTH_CTAS
+    if already_registered or auth_screen == "LOGGED_IN":
+        target_keywords = tuple(k for k in raw_keywords if k not in _AUTH_ONLY_CTAS)
+        fallback_keywords = tuple(k for k in FALLBACK_AUTH_CTAS if k not in _AUTH_ONLY_CTAS)
+    else:
+        target_keywords = raw_keywords
+        fallback_keywords = FALLBACK_AUTH_CTAS
+    cta = _pick_cta_element(buttons, links, target_keywords, clicked_sigs) if target_keywords else None
+    if not cta and fallback_keywords and target_keywords is not fallback_keywords:
+        cta = _pick_cta_element(buttons, links, fallback_keywords, clicked_sigs)
     if cta:
         return {
             "mode": "CLICK_LINK" if cta["kind"] == "link" else "CLICK_ELEMENT",
@@ -1654,16 +1882,87 @@ def plan_form_actions(
                 if s_idx != -1 and e_idx != -1:
                     parsed = json.loads(txt[s_idx : e_idx + 1])
                     chosen_sel = str(parsed.get("selector") or "").strip()
+                    chosen_href = str(parsed.get("href") or "").strip()
                     if chosen_sel and f"llm:{chosen_sel}" not in clicked_sigs:
-                        return {
+                        candidate_plan = {
                             "mode": "CLICK_ELEMENT",
                             "auth_screen": auth_screen,
                             "fills": [],
-                            "target": {"kind": "button", "selector": chosen_sel, "sig": f"llm:{chosen_sel}", "label": "AI-selected CTA", "href": str(parsed.get("href") or "")},
+                            "target": {"kind": "button", "selector": chosen_sel, "sig": f"llm:{chosen_sel}", "label": "AI-selected CTA", "href": chosen_href},
                             "nav_selector": chosen_sel,
-                            "nav_href": str(parsed.get("href") or ""),
+                            "nav_href": chosen_href,
                         }
+                        if validate_planned_action(candidate_plan, page_url, allow_oauth=google_oauth_permitted)["valid"]:
+                            return candidate_plan
         except Exception as exc:
             logger.debug(f"Gemini DOM selector fallback skipped: {exc}")
 
     return {"mode": "NO_ACTION", "auth_screen": auth_screen, "fills": []}
+
+
+ALLOWED_PLANNER_MODES = {
+    "FILL_AND_SUBMIT",
+    "CLICK_ELEMENT",
+    "CLICK_LINK",
+    "NO_ACTION",
+    "STOP_AUTH_STATE",
+    "NEEDS_USER_CONSENT",
+    "NEEDS_USER_REVIEW",
+    "NEEDS_USER_CREDENTIALS",
+    "NEEDS_USER_FILE",
+}
+ALLOWED_FILL_ACTIONS = {"fill", "fill_date", "fill_rich", "select", "select_combobox", "check", "upload", "noop_already_filled"}
+
+
+def is_allowed_navigation_url(target_url: str, base_url_or_domain: str, allow_oauth: bool = False) -> bool:
+    """Enforce domain allowlisting for navigation/redirect targets (blocks javascript:, data:, and stray third-party ad URLs)."""
+    raw = str(target_url or "").strip()
+    if not raw:
+        return True
+    low = raw.lower()
+    if low.startswith(("javascript:", "data:", "vbscript:", "file:")):
+        return False
+    if raw.startswith(("/", "#", "?")):
+        return True
+    parsed_t = urlsplit(low)
+    if parsed_t.scheme not in ("http", "https"):
+        return False
+    target_host = (parsed_t.hostname or "").removeprefix("www.")
+    base_raw = str(base_url_or_domain or "").strip().lower()
+    base_host = (urlsplit(base_raw).hostname if "://" in base_raw else base_raw.split("/")[0]).removeprefix("www.")
+    if not target_host or not base_host:
+        return False
+    if target_host == base_host or target_host.endswith("." + base_host) or base_host.endswith("." + target_host):
+        return True
+    if allow_oauth:
+        for sso in EXTERNAL_SSO_LOGIN_HOSTS:
+            sso_host = sso.split("/", 1)[0]
+            if target_host == sso_host or target_host.endswith("." + sso_host):
+                return True
+    return False
+
+
+def validate_planned_action(
+    plan: Dict[str, Any],
+    base_url_or_domain: str,
+    allow_oauth: bool = False,
+) -> Dict[str, Any]:
+    """Validate planner output against an action allowlist, safe selector syntax, and domain boundaries."""
+    mode = str(plan.get("mode") or "")
+    if mode not in ALLOWED_PLANNER_MODES:
+        return {"valid": False, "reason": f"Disallowed planner mode: {mode}"}
+    for item in (plan.get("fills") or []):
+        act = str(item.get("action") or "")
+        sel = str(item.get("selector") or "").strip()
+        if act not in ALLOWED_FILL_ACTIONS or not sel:
+            return {"valid": False, "reason": f"Disallowed fill action or empty selector: {act}"}
+    if mode in ("CLICK_ELEMENT", "CLICK_LINK"):
+        nav_href = str(plan.get("nav_href") or "").strip()
+        if nav_href and not is_allowed_navigation_url(nav_href, base_url_or_domain, allow_oauth=allow_oauth):
+            return {"valid": False, "reason": f"Navigation URL outside allowed domain: {nav_href[:60]}"}
+        nav_sel = str(plan.get("nav_selector") or "").strip()
+        if not nav_sel and not nav_href:
+            return {"valid": False, "reason": "Click action missing both selector and href"}
+        if any(bad in nav_sel.lower() for bad in ("javascript:", "<script", "eval(")):
+            return {"valid": False, "reason": "Unsafe selector pattern"}
+    return {"valid": True, "reason": ""}

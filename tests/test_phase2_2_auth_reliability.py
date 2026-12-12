@@ -520,3 +520,292 @@ def test_google_oauth_project_email_isolation_and_chooser_guard(monkeypatch):
     assert filled_values == ["rwonlineclasses@gmail.com"]
 
 
+def test_post_login_never_clicks_auth_ctas_and_picks_submission_cta():
+    logged_in_dom = {
+        "page_title": "Welcome",
+        "h1": "Home",
+        "fields": [],
+        "buttons": [
+            {"selector": "#btn-signup", "type": "button", "text": "Sign Up"},
+            {"selector": "#btn-login", "type": "button", "text": "Log In"},
+            {"selector": "#btn-submit", "type": "button", "text": "Submit Post"},
+        ],
+        "links": [],
+    }
+    plan = plan_form_actions(
+        logged_in_dom,
+        BASE_KIT,
+        "Editorial / Outreach Only",
+        already_registered=True,
+        page_url="https://site.test/home",
+    )
+    assert plan["mode"] == "CLICK_ELEMENT"
+    assert plan["target"]["selector"] == "#btn-submit"
+
+    # Even if no submission CTA exists, already_registered=True must not fall back to Sign Up / Log In
+    auth_only_header = {
+        "page_title": "Home",
+        "h1": "Home",
+        "fields": [],
+        "buttons": [
+            {"selector": "#btn-signup", "type": "button", "text": "Sign Up"},
+            {"selector": "#btn-login", "type": "button", "text": "Log In"},
+        ],
+        "links": [],
+    }
+    plan_none = plan_form_actions(
+        auth_only_header,
+        BASE_KIT,
+        "Editorial / Outreach Only",
+        already_registered=True,
+        page_url="https://site.test/home",
+    )
+    assert plan_none["mode"] == "NO_ACTION"
+
+
+def test_google_oauth_signing_back_in_clicks_continue_before_email_dropdown():
+    consent_with_email_pill = {
+        "page_title": "Sign in - Google Accounts",
+        "h1": "You're signing back in to slideserve.com",
+        "visible_text_sample": "You're signing back in to slideserve.com rwonlineclasses@gmail.com Continue Cancel",
+        "fields": [],
+        "buttons": [
+            {"selector": "#acct-pill", "type": "button", "text": "rwonlineclasses@gmail.com"},
+            {"selector": "#cancel-btn", "type": "button", "text": "Cancel"},
+            {"selector": "#continue-btn", "type": "button", "text": "Continue"},
+        ],
+        "links": [],
+    }
+    kit = {**BASE_KIT, "contact_email": "rwonlineclasses@gmail.com", "permit_google_oauth": True}
+    plan = plan_form_actions(
+        consent_with_email_pill,
+        kit,
+        "Editorial / Outreach Only",
+        page_url="https://accounts.google.com/signin/oauth/id?authuser=0",
+        prefer_google_oauth=True,
+    )
+    assert plan["mode"] == "CLICK_ELEMENT"
+    assert plan["auth_screen"] == "GOOGLE_OAUTH_CONSENT"
+    assert plan["target"]["selector"] == "#continue-btn"
+
+
+def test_classifier_confidence_allowlist_identity_and_versioned_playbooks(tmp_path):
+    import os
+    from app.agent.dom_planner import (
+        classify_auth_screen_detailed,
+        is_allowed_navigation_url,
+        validate_planned_action,
+    )
+    from app.agent.site_playbooks import (
+        cleanup_stale_diagnostic_artifacts,
+        compute_auth_metrics,
+        is_playbook_stale,
+        record_auth_attempt,
+        record_playbook_failure,
+        record_site_playbook,
+        rollback_site_playbook,
+    )
+
+    # 1. Confidence-scored classifier
+    login_dom = {
+        "page_title": "Sign In",
+        "h1": "Log In",
+        "fields": [
+            {"selector": "#em", "type": "email", "name": "email"},
+            {"selector": "#pw", "type": "password", "name": "password"},
+        ],
+        "buttons": [{"selector": "#go", "type": "submit", "text": "Log In"}],
+        "links": [],
+    }
+    cls_hi = classify_auth_screen_detailed(login_dom, page_url="https://site.test/login")
+    assert cls_hi["flow"] == "LOGIN"
+    assert cls_hi["tier"] == "high"
+    assert cls_hi["confidence"] >= 0.80
+    assert "visible_password_input" in cls_hi["evidence"]
+
+    empty_dom = {"page_title": "", "h1": "", "fields": [], "buttons": [], "links": []}
+    cls_low = classify_auth_screen_detailed(empty_dom, page_url="https://site.test/")
+    assert cls_low["tier"] == "low"
+    assert "empty_dom_snapshot" in cls_low["unknowns"]
+
+    # 2. Allowlist + domain boundary validation
+    assert is_allowed_navigation_url("/profile", "https://site.test/login") is True
+    assert is_allowed_navigation_url("https://evil-ad.example/click", "https://site.test/login") is False
+    assert is_allowed_navigation_url("javascript:alert(1)", "https://site.test/login") is False
+    assert is_allowed_navigation_url("https://accounts.google.com/o/oauth2/v2/auth", "https://site.test/login", allow_oauth=True) is True
+    bad_plan = {"mode": "CLICK_LINK", "nav_selector": "#x", "nav_href": "https://evil-ad.example/phish"}
+    assert validate_planned_action(bad_plan, "https://site.test/login")["valid"] is False
+
+    # 3. Account identity match vs mismatch in verify_login_outcome
+    before_login = {"fields": [{"type": "email"}, {"type": "password"}], "buttons": [], "links": []}
+    after_matched = {
+        "fields": [],
+        "buttons": [{"text": "Log out"}],
+        "links": [{"text": "rwonlineclasses@gmail.com"}],
+        "visible_text_sample": "Dashboard rwonlineclasses@gmail.com Edit Profile",
+    }
+    out_ok = verify_login_outcome(
+        "https://site.test/login",
+        "https://site.test/dashboard",
+        before_login,
+        after_matched,
+        expected_email="rwonlineclasses@gmail.com",
+    )
+    assert out_ok["outcome"] == "AUTHENTICATED"
+    assert "account_identity_matched" in out_ok["signals"]
+
+    after_wrong_acct = {
+        "fields": [],
+        "buttons": [{"text": "Log out"}],
+        "links": [{"text": "other.person@gmail.com"}],
+        "visible_text_sample": "Dashboard other.person@gmail.com",
+    }
+    out_mismatch = verify_login_outcome(
+        "https://site.test/login",
+        "https://site.test/dashboard",
+        before_login,
+        after_wrong_acct,
+        expected_email="rwonlineclasses@gmail.com",
+    )
+    assert out_mismatch["outcome"] == "UNCERTAIN"
+    assert "account_identity_mismatch" in out_mismatch["signals"]
+
+    # 4. Versioned playbooks, failure decay, rollback, metrics, and artifact cleanup
+    pb_file = str(tmp_path / "playbooks.json")
+    v1 = record_site_playbook(
+        "https://site.test",
+        auth_url="https://site.test/login",
+        succeeded=True,
+        field_hints={"email": ["label:Email"]},
+        playbook_path=pb_file,
+    )
+    assert v1["version"] == 1
+    assert v1["field_hints"]["email"] == ["label:Email"]
+    v2 = record_site_playbook(
+        "https://site.test",
+        auth_url="https://site.test/v2/signin",
+        succeeded=True,
+        playbook_path=pb_file,
+    )
+    assert v2["version"] == 2
+    assert len(v2["history"]) == 1
+
+    rolled = rollback_site_playbook("https://site.test", playbook_path=pb_file)
+    assert rolled is not None and rolled["auth_url"] == "https://site.test/login"
+
+    for _ in range(5):
+        pb_after_fail = record_playbook_failure("https://site.test", reason="Selector changed", playbook_path=pb_file)
+    assert is_playbook_stale(pb_after_fail) is True
+
+    record_auth_attempt("https://site.test", "LOGIN", "AUTHENTICATED", playbook_path=pb_file)
+    record_auth_attempt("https://site.test", "CAPTCHA", "CLEARED", human_handoff=True, recovered=True, playbook_path=pb_file)
+    metrics = compute_auth_metrics(playbook_path=pb_file)
+    assert metrics["verified_login_success_rate"] == 1.0
+    assert metrics["human_handoff_rate"] == 0.5
+    assert metrics["recovery_rate"] == 1.0
+
+    diag_dir = tmp_path / "diag"
+    diag_dir.mkdir()
+    old_shot = diag_dir / "old.png"
+    old_shot.write_bytes(b"png")
+    os.utime(old_shot, (1000, 1000))
+    assert cleanup_stale_diagnostic_artifacts(str(diag_dir), max_age_hours=24) == 1
+    assert not old_shot.exists()
+
+
+def test_teach_mode_safe_learning_and_playbook_replay(tmp_path):
+    from app.agent.runner import _extract_safe_teach_learning
+    from app.agent.site_playbooks import get_site_playbook, record_site_playbook
+
+    raw_events = [
+        {"kind": "click", "label": "My Account", "selector": "#acct-menu", "url": "https://site.test/dashboard"},
+        {"kind": "click", "label": "Edit Profile", "selector": "#edit-prof", "url": "https://site.test/dashboard"},
+        {"kind": "field", "type": "password", "name": "pwd", "label": "Password", "selector": "#pwd", "url": "https://site.test/account"},
+        {"kind": "field", "type": "text", "name": "otp_code", "label": "OTP Code", "selector": "#otp", "url": "https://site.test/account"},
+        {"kind": "field", "type": "url", "name": "website", "label": "Website URL", "selector": "#website", "url": "https://site.test/account/profile?tab=1"},
+        {"kind": "field", "type": "textarea", "name": "bio", "label": "Short Bio", "selector": "#bio", "url": "https://site.test/account/profile?tab=1"},
+    ]
+    learned = _extract_safe_teach_learning(raw_events)
+    assert len(learned["nav_steps"]) == 2
+    assert learned["nav_steps"][0]["label"] == "My Account"
+    assert "project_url" in learned["field_hints"]
+    assert "short_bio" in learned["field_hints"]
+    assert "password" not in str(learned["field_hints"]).lower()
+    assert "otp" not in str(learned["field_hints"]).lower()
+    assert learned["profile_or_submit_url"] == "https://site.test/account/profile"
+
+    pb_file = str(tmp_path / "teach_pb.json")
+    record_site_playbook(
+        "https://site.test",
+        nav_steps=learned["nav_steps"],
+        field_hints=learned["field_hints"],
+        blocked_selectors=["#wrong-btn"],
+        playbook_path=pb_file,
+    )
+    loaded = get_site_playbook("https://site.test", playbook_path=pb_file)
+    assert loaded["blocked_selectors"] == ["#wrong-btn"]
+    assert len(loaded["nav_steps"]) == 2
+
+    dom = {
+        "page_title": "Dashboard",
+        "h1": "Dashboard",
+        "fields": [],
+        "buttons": [
+            {"selector": "#wrong-btn", "type": "button", "text": "Dashboard"},
+            {"selector": "#acct-menu", "type": "button", "text": "My Account"},
+        ],
+        "links": [],
+    }
+    plan = plan_form_actions(
+        dom,
+        BASE_KIT,
+        "Editorial / Outreach Only",
+        already_registered=True,
+        page_url="https://site.test/dashboard",
+        learned_playbook=loaded,
+    )
+    assert plan["mode"] == "CLICK_ELEMENT"
+    assert plan["target"]["selector"] == "#acct-menu"
+
+    # Also verify learned field_hints map unfamiliar/custom field selectors to project_kit values
+    custom_form_dom = {
+        "page_title": "Edit Profile",
+        "h1": "Profile",
+        "fields": [
+            {"selector": "#website", "tag": "input", "type": "text", "name": "f_99", "label": "Custom Link"},
+        ],
+        "buttons": [{"selector": "#save", "type": "submit", "text": "Save"}],
+        "links": [],
+    }
+    form_plan = plan_form_actions(
+        custom_form_dom,
+        BASE_KIT,
+        "Editorial / Outreach Only",
+        already_registered=True,
+        page_url="https://site.test/account/profile",
+        learned_playbook=loaded,
+    )
+    assert form_plan["mode"] == "FILL_AND_SUBMIT"
+    assert form_plan["fills"][0]["purpose"] == "project_url"
+    assert form_plan["fills"][0]["value"] == BASE_KIT["project_url"]
+
+    # When user already checked the Terms checkbox in Chrome (checked=True), do NOT re-pause for consent
+    checked_terms_dom = {
+        "page_title": "Post Ad",
+        "h1": "Post Ad",
+        "fields": [
+            {"selector": "#em", "tag": "input", "type": "email", "name": "email", "label": "Email"},
+            {"selector": "#terms", "tag": "input", "type": "checkbox", "name": "terms", "label": "I agree to the terms of use", "checked": True},
+        ],
+        "buttons": [{"selector": "#post", "type": "submit", "text": "Post Now"}],
+        "links": [],
+    }
+    resumed_plan = plan_form_actions(checked_terms_dom, BASE_KIT, "Editorial / Outreach Only", page_url="https://site.test/post")
+    assert resumed_plan["mode"] == "FILL_AND_SUBMIT"
+    assert resumed_plan["submit_selector"] == "#post"
+
+
+
+
+
+

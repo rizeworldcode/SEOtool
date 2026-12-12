@@ -1,0 +1,24 @@
+2026/12/12-11:27:16.512 7926ce Reusing MANIFEST /Volumes/HIKVISION/seo-automation/data/agent_browser_profiles/acct_d64daad5a260/Default/Local Storage/leveldb/MANIFEST-000001
+2026/12/12-11:27:16.532 7926ce Recovering log #14
+2026/12/12-11:27:16.536 7926ce Reusing old log /Volumes/HIKVISION/seo-automation/data/agent_browser_profiles/acct_d64daad5a260/Default/Local Storage/leveldb/000014.log 
+2026/12/12-11:30:14.161 7926d3 Level-0 table #18: started
+2026/12/12-11:30:14.174 7926d3 Level-0 table #18: 22654 bytes OK
+2026/12/12-11:30:14.246 7926d3 Delete type=0 #14
+2026/12/12-11:30:14.248 7926d3 Compacting 4@0 + 1@1 files
+2026/12/12-11:30:14.302 7926d3 Generated table #19@0: 172 keys, 1716537 bytes
+2026/12/12-11:30:14.302 7926d3 Compacted 4@0 + 1@1 files => 1716537 bytes
+2026/12/12-11:30:14.306 7926d3 compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/12/12-11:30:14.308 7926d3 Delete type=2 #8
+2026/12/12-11:30:14.308 7926d3 Delete type=2 #10
+2026/12/12-11:30:14.309 7926d3 Delete type=2 #13
+2026/12/12-11:30:14.309 7926d3 Delete type=2 #15
+2026/12/12-11:30:14.309 7926d3 Delete type=2 #18
+2026/12/12-11:30:43.051 7926d3 Level-0 table #21: started
+2026/12/12-11:30:43.125 7926d3 Level-0 table #21: 1678816 bytes OK
+2026/12/12-11:30:43.131 7926d3 Delete type=0 #17
+2026/12/12-11:32:43.052 7926d3 Level-0 table #23: started
+2026/12/12-11:32:43.074 7926d3 Level-0 table #23: 165298 bytes OK
+2026/12/12-11:32:43.081 7926d3 Delete type=0 #20
+2026/12/12-11:39:35.680 7926d3 Level-0 table #25: started
+2026/12/12-11:39:35.687 7926d3 Level-0 table #25: 17718 bytes OK
+2026/12/12-11:39:35.693 7926d3 Delete type=0 #22

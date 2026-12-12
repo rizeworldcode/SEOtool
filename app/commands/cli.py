@@ -952,6 +952,8 @@ def agent_run(
     imap_password: str = typer.Option("", "--imap-password", help="Optional IMAP App Password (prefer LP_IMAP_PASSWORD env var)"),
     google_oauth: Optional[bool] = typer.Option(None, "--google-oauth/--no-google-oauth", help="Prefer 1-click Continue with Google when logged into Gmail in Chrome (default: auto-detect)"),
     reuse_profile: bool = typer.Option(False, "--reuse-profile/--isolated-profile", help="Reuse persistent Chrome profile (needed to keep Gmail login across runs for --google-oauth)"),
+    teach: bool = typer.Option(False, "--teach/--no-teach", help="Pause per site when stuck, learn from your manual Chrome steps, and wait until site is done"),
+    accept_terms: bool = typer.Option(False, "--accept-terms/--no-accept-terms", help="Explicitly authorize the agent to tick required Terms & Conditions checkboxes (marketing emails stay unchecked)"),
 ):
     """
     Launch the Fully Automated Visible-Chrome Agent to execute queued backlink submissions end-to-end.
@@ -983,6 +985,8 @@ def agent_run(
         imap_password=resolved_imap,
         google_oauth=google_oauth,
         isolated_profile=not (reuse_profile or bool(google_oauth)),
+        teach_mode=teach,
+        accept_terms=accept_terms,
     )
 
 

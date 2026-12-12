@@ -17,9 +17,9 @@ import json
 import os
 import shutil
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from app.security.crypto import (
     ENCRYPTED_PREFIX,
@@ -145,11 +145,16 @@ def record_site_playbook(
     verified_password: Optional[str] = None,
     last_status: Optional[str] = None,
     succeeded: bool = False,
+    field_hints: Optional[Dict[str, List[str]]] = None,
+    verification_rules: Optional[List[str]] = None,
+    nav_steps: Optional[List[Dict[str, str]]] = None,
+    blocked_selectors: Optional[List[str]] = None,
     playbook_path: str = DEFAULT_PLAYBOOK_PATH,
 ) -> Dict[str, Any]:
     """
     Merge new learned routes/platform/verified credential references into the domain's playbook.
     Passwords are encrypted with AES-256-GCM before storage and never persisted in plaintext.
+    Maintains version, freshness, confidence, and bounded rollback history.
     """
     dom = _normalize_domain(domain_or_url)
     if not dom:
@@ -166,7 +171,22 @@ def record_site_playbook(
 
     with _PLAYBOOK_LOCK:
         store = load_playbooks(playbook_path)
-        entry: Dict[str, Any] = dict(store.get(dom) or {"domain": dom})
+        existing = store.get(dom)
+        entry: Dict[str, Any] = dict(existing or {"domain": dom})
+
+        if existing and (
+            (auth_url and auth_url != existing.get("auth_url"))
+            or (profile_or_submit_url and profile_or_submit_url != existing.get("profile_or_submit_url"))
+        ):
+            history = list(entry.get("history") or [])
+            history.append({
+                "version": int(existing.get("version") or 1),
+                "platform_family": existing.get("platform_family", "generic"),
+                "auth_url": existing.get("auth_url"),
+                "profile_or_submit_url": existing.get("profile_or_submit_url"),
+                "updated_at": existing.get("updated_at"),
+            })
+            entry["history"] = history[-5:]
 
         if platform_family and platform_family != "generic":
             entry["platform_family"] = platform_family
@@ -178,6 +198,38 @@ def record_site_playbook(
 
         if profile_or_submit_url and str(profile_or_submit_url).startswith(("http://", "https://")):
             entry["profile_or_submit_url"] = str(profile_or_submit_url)
+
+        if isinstance(field_hints, dict) and field_hints:
+            merged_hints = dict(entry.get("field_hints") or {})
+            for k, v in field_hints.items():
+                if isinstance(v, list):
+                    merged_hints[str(k)] = [str(s)[:120] for s in v[:5]]
+            entry["field_hints"] = merged_hints
+
+        if isinstance(verification_rules, list) and verification_rules:
+            entry["verification_rules"] = [str(r)[:64] for r in verification_rules[:8]]
+
+        if isinstance(nav_steps, list) and nav_steps:
+            clean_steps: List[Dict[str, str]] = []
+            for st in nav_steps[:10]:
+                if not isinstance(st, dict):
+                    continue
+                clean_steps.append({
+                    "kind": str(st.get("kind") or "click")[:20],
+                    "label": str(st.get("label") or "")[:80],
+                    "selector": str(st.get("selector") or "")[:120],
+                    "url": str(st.get("url") or "")[:200],
+                })
+            if clean_steps:
+                entry["nav_steps"] = clean_steps
+
+        if isinstance(blocked_selectors, list) and blocked_selectors:
+            existing_blocked = list(entry.get("blocked_selectors") or [])
+            for bsel in blocked_selectors:
+                bs = str(bsel or "").strip()[:120]
+                if bs and bs not in existing_blocked:
+                    existing_blocked.append(bs)
+            entry["blocked_selectors"] = existing_blocked[-15:]
 
         if vault_ref and encrypted_val:
             v_path = _vault_path_for(playbook_path)
@@ -204,8 +256,19 @@ def record_site_playbook(
 
         if succeeded:
             entry["success_count"] = int(entry.get("success_count") or 0) + 1
+            entry["last_verified_at"] = datetime.now(timezone.utc).isoformat()
         elif "success_count" not in entry:
             entry["success_count"] = 0
+
+        if "failure_count" not in entry:
+            entry["failure_count"] = 0
+
+        succ = int(entry.get("success_count") or 0)
+        fail = int(entry.get("failure_count") or 0)
+        entry["confidence"] = round((succ + 1) / (succ + fail + 2), 2)
+        entry["version"] = int(entry.get("version") or 0) + 1
+        if (verified_email or succeeded) and "last_verified_at" not in entry:
+            entry["last_verified_at"] = datetime.now(timezone.utc).isoformat()
 
         entry["updated_at"] = datetime.now(timezone.utc).isoformat()
         store[dom] = entry
@@ -317,3 +380,165 @@ def migrate_legacy_playbooks(playbook_path: str = DEFAULT_PLAYBOOK_PATH) -> Dict
             "failed": failed_count,
             "backup_path": str(backup_path),
         }
+
+
+def record_playbook_failure(
+    domain_or_url: str,
+    reason: str = "",
+    playbook_path: str = DEFAULT_PLAYBOOK_PATH,
+) -> Dict[str, Any]:
+    """Increment failure_count and recompute confidence for a domain playbook without storing secrets."""
+    dom = _normalize_domain(domain_or_url)
+    if not dom:
+        return {}
+    with _PLAYBOOK_LOCK:
+        store = load_playbooks(playbook_path)
+        entry = dict(store.get(dom) or {})
+        if not entry:
+            return {}
+        entry["failure_count"] = int(entry.get("failure_count") or 0) + 1
+        succ = int(entry.get("success_count") or 0)
+        fail = int(entry.get("failure_count") or 0)
+        entry["confidence"] = round((succ + 1) / (succ + fail + 2), 2)
+        if reason:
+            entry["last_failure_reason"] = str(reason)[:160]
+        entry["updated_at"] = datetime.now(timezone.utc).isoformat()
+        store[dom] = entry
+        _save_playbooks(store, playbook_path=playbook_path)
+        return dict(entry)
+
+
+def is_playbook_stale(
+    entry: Dict[str, Any],
+    max_age_days: int = 30,
+    min_confidence: float = 0.45,
+) -> bool:
+    """Return True if a playbook is stale by age or degraded confidence."""
+    if not entry:
+        return False
+    conf = entry.get("confidence")
+    if conf is not None and float(conf) < min_confidence:
+        return True
+    ts_raw = str(entry.get("last_verified_at") or entry.get("updated_at") or "").strip()
+    if not ts_raw:
+        return False
+    try:
+        ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - ts) > timedelta(days=max_age_days)
+    except Exception:
+        return False
+
+
+def rollback_site_playbook(
+    domain_or_url: str,
+    target_version: Optional[int] = None,
+    playbook_path: str = DEFAULT_PLAYBOOK_PATH,
+) -> Optional[Dict[str, Any]]:
+    """Restore a prior playbook snapshot from `history` when selectors/routes regress."""
+    dom = _normalize_domain(domain_or_url)
+    if not dom:
+        return None
+    with _PLAYBOOK_LOCK:
+        store = load_playbooks(playbook_path)
+        entry = dict(store.get(dom) or {})
+        history = list(entry.get("history") or [])
+        if not history:
+            return None
+        chosen = None
+        if target_version is not None:
+            for snap in reversed(history):
+                if int(snap.get("version") or 0) == int(target_version):
+                    chosen = snap
+                    break
+        if chosen is None:
+            chosen = history.pop()
+        else:
+            history.remove(chosen)
+        entry["auth_url"] = chosen.get("auth_url")
+        entry["profile_or_submit_url"] = chosen.get("profile_or_submit_url")
+        entry["platform_family"] = chosen.get("platform_family", entry.get("platform_family", "generic"))
+        entry["history"] = history
+        entry["version"] = int(entry.get("version") or 1) + 1
+        entry["updated_at"] = datetime.now(timezone.utc).isoformat()
+        store[dom] = entry
+        _save_playbooks(store, playbook_path=playbook_path)
+        return dict(entry)
+
+
+def _metrics_path_for(playbook_path: str) -> Path:
+    return Path(playbook_path).parent / "agent_auth_metrics.json"
+
+
+def record_auth_attempt(
+    domain_or_url: str,
+    flow: str,
+    outcome: str,
+    *,
+    human_handoff: bool = False,
+    recovered: bool = False,
+    false_success: bool = False,
+    playbook_path: str = DEFAULT_PLAYBOOK_PATH,
+) -> Dict[str, Any]:
+    """Record a redacted auth attempt for benchmark metrics (never stores secrets)."""
+    dom = _normalize_domain(domain_or_url) or "unknown"
+    m_path = _metrics_path_for(playbook_path)
+    with _PLAYBOOK_LOCK:
+        data = _load_json_dict(m_path)
+        attempts = list(data.get("attempts") or [])
+        attempts.append({
+            "domain": dom,
+            "flow": str(flow or "UNKNOWN")[:32],
+            "outcome": str(outcome or "UNKNOWN")[:32],
+            "human_handoff": bool(human_handoff),
+            "recovered": bool(recovered),
+            "false_success": bool(false_success),
+            "ts": datetime.now(timezone.utc).isoformat(),
+        })
+        data["attempts"] = attempts[-500:]
+        _save_json_dict(data, m_path)
+    return compute_auth_metrics(playbook_path=playbook_path)
+
+
+def compute_auth_metrics(playbook_path: str = DEFAULT_PLAYBOOK_PATH) -> Dict[str, Any]:
+    """Compute the 6 authentication reliability metrics across recorded attempts."""
+    data = _load_json_dict(_metrics_path_for(playbook_path))
+    attempts = list(data.get("attempts") or [])
+    total = len(attempts)
+    login_atts = [a for a in attempts if a.get("flow") == "LOGIN"]
+    signup_atts = [a for a in attempts if a.get("flow") == "SIGNUP"]
+    reported_succ = [a for a in attempts if a.get("outcome") in ("AUTHENTICATED", "SUBMITTED", "LIVE_VERIFIED")]
+    recoverable = [a for a in attempts if a.get("outcome") in ("RECOVERED", "FAILED") or a.get("recovered")]
+    handoffs = [a for a in attempts if a.get("human_handoff")]
+
+    return {
+        "total_attempts": total,
+        "verified_login_success_rate": round(sum(1 for a in login_atts if a.get("outcome") in ("AUTHENTICATED", "SUBMITTED", "LIVE_VERIFIED")) / len(login_atts), 3) if login_atts else 0.0,
+        "verified_signup_success_rate": round(sum(1 for a in signup_atts if a.get("outcome") in ("AUTHENTICATED", "SUBMITTED", "LIVE_VERIFIED")) / len(signup_atts), 3) if signup_atts else 0.0,
+        "false_success_rate": round(sum(1 for a in reported_succ if a.get("false_success")) / len(reported_succ), 3) if reported_succ else 0.0,
+        "recovery_rate": round(sum(1 for a in recoverable if a.get("recovered")) / len(recoverable), 3) if recoverable else 0.0,
+        "human_handoff_rate": round(len(handoffs) / total, 3) if total else 0.0,
+    }
+
+
+def cleanup_stale_diagnostic_artifacts(directory: str, max_age_hours: int = 24) -> int:
+    """Delete expired temporary diagnostic screenshots/traces older than `max_age_hours`."""
+    root = Path(directory)
+    if not root.exists() or not root.is_dir():
+        return 0
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+    removed = 0
+    for item in root.iterdir():
+        if not item.is_file():
+            continue
+        if item.suffix.lower() not in (".png", ".jpg", ".jpeg", ".zip", ".har", ".trace"):
+            continue
+        try:
+            mtime = datetime.fromtimestamp(item.stat().st_mtime, tz=timezone.utc)
+            if mtime < cutoff:
+                item.unlink(missing_ok=True)
+                removed += 1
+        except Exception:
+            continue
+    return removed
