@@ -1004,6 +1004,11 @@ def agent_test_auth(
     headless: bool = typer.Option(False, "--headless", help="Run headless instead of visible Chrome"),
     imap_password: str = typer.Option("", "--imap-password", help="Optional IMAP App Password (prefer LP_IMAP_PASSWORD env var)"),
     google_oauth: Optional[bool] = typer.Option(None, "--google-oauth/--no-google-oauth", help="Prefer 1-click Continue with Google when available"),
+    reuse_profile: bool = typer.Option(False, "--reuse-profile/--isolated-profile", help="Reuse persistent Chrome profile for project email (keeps Gmail login for --google-oauth)"),
+    teach: bool = typer.Option(False, "--teach/--no-teach", help="Pause when stuck, learn from your manual Chrome steps, and wait until site is done"),
+    accept_terms: bool = typer.Option(False, "--accept-terms/--no-accept-terms", help="Explicitly authorize the agent to tick required Terms & Conditions checkboxes"),
+    pdf: str = typer.Option("", "--pdf", help="Optional local PDF file path for PDF submission websites"),
+    ppt: str = typer.Option("", "--ppt", help="Optional local PPT/PPTX file path for PPT submission websites"),
 ):
     """
     Test & run the Login / Signup automation directly on any single URL in visible Chrome.
@@ -1028,6 +1033,11 @@ def agent_test_auth(
         headless=headless,
         imap_password=resolved_imap,
         google_oauth=google_oauth,
+        isolated_profile=not (reuse_profile or bool(google_oauth)),
+        teach_mode=teach,
+        accept_terms=accept_terms,
+        pdf_path=pdf,
+        ppt_path=ppt,
     )
 
 

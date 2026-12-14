@@ -2524,8 +2524,10 @@ def run_test_auth_single_url(
     isolated_profile: bool = True,
     teach_mode: bool = False,
     accept_terms: bool = False,
+    pdf_path: str = "",
+    ppt_path: str = "",
 ) -> None:
-    """Dedicated single-site Login & Signup trainer/verifier (`./dataengine agent test-auth`)."""
+    """Dedicated single-site Login, Signup & Backlink trainer/verifier (`./dataengine agent test-auth`)."""
     pw_sync_mod = importlib.import_module("playwright.sync_api")
     sync_playwright = getattr(pw_sync_mod, "sync_playwright")
 
@@ -2540,7 +2542,12 @@ def run_test_auth_single_url(
         "long_description": f"{brand_name} resources and digital solutions.",
         "category": "Business & Services",
         "anchor_keywords": [brand_name],
+        "authorize_terms_consent": bool(accept_terms),
     }
+    if pdf_path and os.path.exists(pdf_path):
+        kit["pdf_file_path"] = os.path.abspath(pdf_path)
+    if ppt_path and os.path.exists(ppt_path):
+        kit["ppt_file_path"] = os.path.abspath(ppt_path)
     sub_info = detect_submission_opportunity(target_url, fetch_live=False)
     synthetic_task = {
         "task_id": "test_auth_001",
@@ -2560,13 +2567,24 @@ def run_test_auth_single_url(
             border_style="cyan",
         )
     )
+    active_profile_dir = (
+        _create_isolated_profile_dir("test_auth")
+        if isolated_profile
+        else _profile_dir_for_email(profile_dir, email.strip())
+    )
     try:
         with sync_playwright() as pw:
-            context = _launch_chrome_context(pw, profile_dir=profile_dir, headless=headless)
+            context = _launch_chrome_context(pw, profile_dir=active_profile_dir, headless=headless)
             page = context.pages[0] if context.pages else context.new_page()
             # Never automatically enable Google OAuth solely because Chrome has Google cookies;
             # require explicit --google-oauth opt-in.
             use_google_oauth = bool(google_oauth)
+            if use_google_oauth and not headless:
+                use_google_oauth = _ensure_google_signin_if_requested(
+                    context,
+                    page,
+                    expected_email=email.strip(),
+                )
             if use_google_oauth:
                 console.print("[cyan]↳ Google OAuth mode active (will auto-prefer Continue with Google when available)[/cyan]")
             try:
@@ -2582,12 +2600,15 @@ def run_test_auth_single_url(
                     confirm_before_submit=False,
                     imap_password=imap_password,
                     prefer_google_oauth=use_google_oauth,
+                    teach_mode=teach_mode,
                 )
             finally:
                 try:
                     context.close()
                 except Exception:
                     pass
+                if isolated_profile:
+                    _cleanup_isolated_profile_dir(active_profile_dir)
     except KeyboardInterrupt:
         console.print("\n[yellow]Stopped by user (Ctrl+C).[/yellow]")
 
