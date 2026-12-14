@@ -889,6 +889,80 @@ def test_pdf_and_ppt_asset_upload_and_smart_selection(tmp_path, monkeypatch):
     assert get_bytes.startswith(b"%PDF-1.4")
 
 
+def test_20_backlink_type_discovery_requirements_and_strategy_planning(tmp_path):
+    from app.agent.backlink_strategy import (
+        BACKLINK_TYPE_BLUEPRINTS,
+        analyze_backlink_requirements,
+        discover_live_backlink_type,
+        generate_outreach_summary,
+    )
+
+    assert len(BACKLINK_TYPE_BLUEPRINTS) == 20
+
+    # 1. PPT Document Sharing detection + missing ppt_file_path check
+    ppt_dom = {
+        "page_title": "Share PowerPoint Slides",
+        "h1": "Upload Presentation",
+        "fields": [{"selector": "#f", "type": "file", "accept": ".ppt,.pptx", "label": "Upload PPTX"}],
+        "buttons": [{"selector": "#up", "type": "button", "text": "Upload Presentation"}],
+        "links": [],
+    }
+    d_ppt = discover_live_backlink_type(ppt_dom, page_url="https://slides.example/upload")
+    assert d_ppt["backlink_type"] == "Document Sharing"
+    req_missing = analyze_backlink_requirements("Document Sharing", BASE_KIT)
+    assert req_missing["ready"] is False
+    assert "ppt_file_path" in req_missing["missing_requirements"]
+
+    ppt_file = tmp_path / "deck.pptx"
+    ppt_file.write_bytes(b"PK\x03\x04deck")
+    req_ok = analyze_backlink_requirements("Document Sharing", {**BASE_KIT, "ppt_file_path": str(ppt_file)})
+    assert req_ok["ready"] is True
+
+    # 2. Blog Commenting detection
+    comment_dom = {
+        "page_title": "SEO Tips Blog",
+        "h1": "Leave a Reply",
+        "fields": [
+            {"selector": "#author", "type": "text", "name": "author", "label": "Name"},
+            {"selector": "#url", "type": "url", "name": "url", "label": "Website"},
+            {"selector": "#comment", "tag": "textarea", "type": "textarea", "name": "comment", "label": "Comment"},
+        ],
+        "buttons": [{"selector": "#post", "type": "submit", "text": "Post Comment"}],
+        "links": [],
+    }
+    d_cmt = discover_live_backlink_type(comment_dom, page_url="https://blog.example/seo-tips")
+    assert d_cmt["backlink_type"] == "Blog Commenting"
+
+    # 3. Directory Submission strategy guides planner CTA
+    dir_dom = {
+        "page_title": "Free Web Directory",
+        "h1": "Web Directory",
+        "fields": [],
+        "buttons": [],
+        "links": [{"selector": "#add-url", "href": "/submit-url", "text": "Submit URL"}],
+    }
+    d_dir = discover_live_backlink_type(dir_dom, page_url="https://dir.example/")
+    assert d_dir["backlink_type"] == "Directory Submission"
+    plan_dir = plan_form_actions(dir_dom, BASE_KIT, "Editorial / Outreach Only", page_url="https://dir.example/", backlink_strategy=d_dir)
+    assert plan_dir["mode"] == "CLICK_LINK"
+    assert plan_dir["target"]["selector"] == "#add-url"
+
+    # 4. Outreach-only Podcast Backlinks summary
+    pod_dom = {
+        "page_title": "Marketing Podcast",
+        "h1": "Be a Guest on Our Podcast",
+        "fields": [],
+        "buttons": [],
+        "links": [{"selector": "#contact", "href": "/contact", "text": "Contact"}],
+    }
+    d_pod = discover_live_backlink_type(pod_dom, page_url="https://podcast.example/")
+    assert d_pod["backlink_type"] == "Podcast Backlinks"
+    assert d_pod["mode"] == "outreach"
+    pitch = generate_outreach_summary("Podcast Backlinks", "https://podcast.example/", pod_dom, BASE_KIT)
+    assert "Podcast Backlinks Outreach Ready" in pitch
+    assert BASE_KIT["project_url"] in pitch
+
+
 
 
 

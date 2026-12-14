@@ -1278,6 +1278,7 @@ def plan_form_actions(
     prefer_google_oauth: bool = False,
     http_status: int = 200,
     learned_playbook: Optional[Dict[str, Any]] = None,
+    backlink_strategy: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Form-scoped planner prioritizing accurate Login & Signup using user's provided
@@ -1864,7 +1865,9 @@ def plan_form_actions(
             }
 
     _AUTH_ONLY_CTAS = {"create account", "sign up", "register", "sign in", "log in", "login", "join", "get started"}
-    raw_keywords = NAV_CTA_KEYWORDS_BY_TYPE.get(submission_type) or FALLBACK_AUTH_CTAS
+    base_keywords = NAV_CTA_KEYWORDS_BY_TYPE.get(submission_type) or FALLBACK_AUTH_CTAS
+    bp_keywords = tuple((backlink_strategy or {}).get("blueprint", {}).get("entry_route_keywords") or ())
+    raw_keywords = bp_keywords + tuple(k for k in base_keywords if k not in bp_keywords) if bp_keywords else base_keywords
     if already_registered or auth_screen == "LOGGED_IN":
         target_keywords = tuple(k for k in raw_keywords if k not in _AUTH_ONLY_CTAS)
         fallback_keywords = tuple(k for k in FALLBACK_AUTH_CTAS if k not in _AUTH_ONLY_CTAS)

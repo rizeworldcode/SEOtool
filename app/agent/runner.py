@@ -50,6 +50,11 @@ from app.agent.dom_planner import (
     validate_planned_action,
     verify_login_outcome,
 )
+from app.agent.backlink_strategy import (
+    analyze_backlink_requirements,
+    discover_live_backlink_type,
+    generate_outreach_summary,
+)
 from app.agent.email_verifier import poll_inbox_for_verification
 from app.agent.site_playbooks import (
     DEFAULT_PLAYBOOK_PATH,
@@ -1578,6 +1583,7 @@ def _execute_single_task_playwright(
     last_backlink_url = ""
     oauth_opener_page = None
     failed_selectors_this_task: List[str] = []
+    discovered_strategy: Optional[Dict[str, Any]] = None
 
     step_num = 0
     max_steps = 28 if teach_mode else 16
@@ -1607,6 +1613,16 @@ def _execute_single_task_playwright(
             cls_detail = classify_auth_screen_detailed(snapshot, page_url=page.url, http_status=nav_status)
             if cls_detail["tier"] == "medium" and not cls_detail["requires_human"]:
                 snapshot = _wait_for_spa_hydration(page, max_wait_ms=1400)
+            discovered_strategy = discover_live_backlink_type(snapshot, page_url=page.url, initial_type=sub_type)
+            req_check = analyze_backlink_requirements(discovered_strategy["backlink_type"], effective_kit)
+            if sub_type == "Editorial / Outreach Only" and discovered_strategy["planner_type"] != "Editorial / Outreach Only":
+                sub_type = discovered_strategy["planner_type"]
+            req_status = "OK" if req_check["ready"] else f"Missing: {', '.join(req_check['missing_requirements'])}"
+            console.print(
+                f"  [dim]↳ Backlink Type:[/dim] [bold]{discovered_strategy['backlink_type']}[/bold] "
+                f"({int(discovered_strategy['confidence'] * 100)}%) | "
+                f"[dim]Process:[/dim] {req_check['process_summary']} | [dim]Req:[/dim] {req_status}"
+            )
         title_now = snapshot.get("page_title") or ""
         val_errors = snapshot.get("validation_errors") or []
         vis_low = str(snapshot.get("visible_text_sample") or "").lower()
@@ -1787,6 +1803,7 @@ def _execute_single_task_playwright(
             prefer_google_oauth=prefer_google_oauth,
             http_status=nav_status,
             learned_playbook=playbook,
+            backlink_strategy=discovered_strategy,
         )
         pending_auth_switch = ""
         mode = plan.get("mode")
@@ -2397,9 +2414,13 @@ def _execute_single_task_playwright(
         console.print(f"[yellow]⏭ Incomplete Auth #{task.get('order_index')} ({note_txt[:95]}) -> next URL[/yellow]")
     else:
         note_txt = (
-            f"Validation error: {last_validation_err}"
-            if last_validation_err
-            else f"No open public signup/submission form detected on {task.get('domain_name')}"
+            generate_outreach_summary(discovered_strategy["backlink_type"], page.url, snapshot, effective_kit)
+            if (discovered_strategy and discovered_strategy.get("mode") == "outreach")
+            else (
+                f"Validation error: {last_validation_err}"
+                if last_validation_err
+                else f"No open public signup/submission form detected on {task.get('domain_name')}"
+            )
         )
         _safe_api_update(
             api, campaign_id, task_id,
