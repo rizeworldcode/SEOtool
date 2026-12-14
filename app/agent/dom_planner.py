@@ -205,8 +205,11 @@ GOOGLE_OAUTH_CTAS: tuple[str, ...] = (
     "continue with google",
     "sign in with google",
     "sign up with google",
+    "join with google",
+    "register with google",
     "log in with google",
     "login with google",
+    "use google",
     "google account",
 )
 
@@ -249,6 +252,8 @@ PROFILE_BIO_NAV_CTAS: tuple[str, ...] = (
     "submit listing",
     "add business",
     "add website",
+    "create website",
+    "create a website",
     "submit site",
     "submit url",
     "add link",
@@ -458,13 +463,15 @@ def detect_human_verification_gate(
                 "gate_type": "OTP_OR_EMAIL_VERIFY",
                 "reason": "OTP / Verification code input active — enter code in Chrome",
             }
-        for otp_tok in OTP_TEXT_MARKERS:
-            if otp_tok in vis_text:
-                return {
-                    "gated": True,
-                    "gate_type": "OTP_OR_EMAIL_VERIFY",
-                    "reason": f"Verification code / email confirmation required ('{otp_tok}')",
-                }
+        is_2fa_promo_banner = _is_2fa_promo_banner(vis_text)
+        if not (is_2fa_promo_banner or is_logged_in_screen(dom_snapshot, page_url=page_url)):
+            for otp_tok in OTP_TEXT_MARKERS:
+                if otp_tok in vis_text:
+                    return {
+                        "gated": True,
+                        "gate_type": "OTP_OR_EMAIL_VERIFY",
+                        "reason": f"Verification code / email confirmation required ('{otp_tok}')",
+                    }
         err_joined = " ".join(str(e).lower() for e in (dom_snapshot.get("validation_errors") or []))
         for pk_tok in PASSKEY_UNSUPPORTED_MARKERS:
             if pk_tok in vis_text:
@@ -508,6 +515,20 @@ def _field_descriptor(field: Dict[str, Any]) -> str:
         str(field.get("autocomplete") or ""),
     ]
     return " ".join(parts).lower()
+
+
+def _is_2fa_promo_banner(vis_text_low: str) -> bool:
+    """Return True when 2FA text is a security-setup promo banner on a dashboard, not an active OTP prompt."""
+    return any(
+        promo in vis_text_low
+        for promo in (
+            "secure your account with two-factor",
+            "adding an additional layer of security",
+            "enable two-factor",
+            "set up two-factor",
+            "turn on two-factor",
+        )
+    )
 
 
 def classify_auth_screen(dom_snapshot: Dict[str, Any], page_url: str = "", http_status: int = 200) -> str:
@@ -564,7 +585,9 @@ def classify_auth_screen(dom_snapshot: Dict[str, Any], page_url: str = "", http_
         or any(k in _field_descriptor(f) for k in ("website", "homepage", "site_url", "web_url"))
     ]
 
-    if dom_snapshot.get("has_otp_inputs") or any(tok in vis_low[:1200] for tok in OTP_TEXT_MARKERS):
+    if dom_snapshot.get("has_otp_inputs") or (
+        not _is_2fa_promo_banner(vis_low[:1200]) and any(tok in vis_low[:1200] for tok in OTP_TEXT_MARKERS)
+    ):
         return "MFA_OTP"
 
     if not pwd_fields and any(tok in vis_low[:1200] for tok in PASSKEY_UNSUPPORTED_MARKERS):

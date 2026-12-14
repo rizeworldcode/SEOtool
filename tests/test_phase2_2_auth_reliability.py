@@ -963,6 +963,39 @@ def test_20_backlink_type_discovery_requirements_and_strategy_planning(tmp_path)
     assert BASE_KIT["project_url"] in pitch
 
 
+def test_2fa_promo_banner_on_dashboard_not_treated_as_otp_gate():
+    squarespace_dash = {
+        "page_title": "Squarespace — Account Dashboard",
+        "h1": "Dashboard",
+        "visible_text_sample": (
+            "Secure your account with Two-factor Authentication "
+            "Keep your Squarespace account secure by adding an additional layer of security, "
+            "two-factor authentication (2FA). Dashboard Domains CREATE WEBSITE"
+        ),
+        "has_otp_inputs": False,
+        "fields": [],
+        "buttons": [{"selector": "#create-site", "type": "button", "text": "CREATE WEBSITE"}],
+        "links": [{"selector": "#dash", "href": "/dashboard", "text": "Dashboard"}],
+    }
+    gate = detect_human_verification_gate(
+        "",
+        "https://account.squarespace.com/",
+        "Squarespace — Account Dashboard",
+        dom_snapshot=squarespace_dash,
+    )
+    assert gate["gated"] is False
+
+    plan = plan_form_actions(
+        squarespace_dash,
+        BASE_KIT,
+        "Profile Creation",
+        already_registered=True,
+        page_url="https://account.squarespace.com/",
+    )
+    assert plan["mode"] == "CLICK_ELEMENT"
+    assert plan["target"]["selector"] == "#create-site"
+
+
 
 
 

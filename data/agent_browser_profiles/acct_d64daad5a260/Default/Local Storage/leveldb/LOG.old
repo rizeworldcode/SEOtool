@@ -1,3 +1,39 @@
-2026/12/12-11:02:46.113 73b99e Reusing MANIFEST /Volumes/HIKVISION/seo-automation/data/agent_browser_profiles/acct_d64daad5a260/Default/Local Storage/leveldb/MANIFEST-000001
-2026/12/12-11:02:46.114 73b99e Recovering log #14
-2026/12/12-11:02:46.116 73b99e Reusing old log /Volumes/HIKVISION/seo-automation/data/agent_browser_profiles/acct_d64daad5a260/Default/Local Storage/leveldb/000014.log 
+2026/12/14-13:50:26.939 9ce851 Reusing MANIFEST /Volumes/HIKVISION/seo-automation/data/agent_browser_profiles/acct_d64daad5a260/Default/Local Storage/leveldb/MANIFEST-000001
+2026/12/14-13:50:26.940 9ce851 Recovering log #36
+2026/12/14-13:50:26.954 9ce851 Level-0 table #38: started
+2026/12/14-13:50:26.982 9ce851 Level-0 table #38: 236104 bytes OK
+2026/12/14-13:50:26.983 9ce851 Recovering log #37
+2026/12/14-13:50:26.984 9ce851 Reusing old log /Volumes/HIKVISION/seo-automation/data/agent_browser_profiles/acct_d64daad5a260/Default/Local Storage/leveldb/000037.log 
+2026/12/14-13:50:26.987 9ce851 Delete type=0 #36
+2026/12/14-13:50:26.988 9ce856 Compacting 4@0 + 1@1 files
+2026/12/14-13:50:27.163 9ce856 Generated table #39@0: 287 keys, 2104559 bytes
+2026/12/14-13:50:27.166 9ce856 Generated table #40@0: 20 keys, 1887 bytes
+2026/12/14-13:50:27.166 9ce856 Compacted 4@0 + 1@1 files => 2106446 bytes
+2026/12/14-13:50:27.196 9ce856 compacted to: files[ 0 2 1 0 0 0 0 ]
+2026/12/14-13:50:27.197 9ce856 Delete type=2 #35
+2026/12/14-13:50:27.197 9ce856 Delete type=2 #29
+2026/12/14-13:50:27.197 9ce856 Delete type=2 #31
+2026/12/14-13:50:27.197 9ce856 Delete type=2 #33
+2026/12/14-13:50:27.197 9ce856 Delete type=2 #38
+2026/12/14-13:50:51.540 9ce856 Level-0 table #42: started
+2026/12/14-13:50:51.580 9ce856 Level-0 table #42: 236079 bytes OK
+2026/12/14-13:50:51.585 9ce856 Delete type=0 #37
+2026/12/14-13:52:28.808 9ce856 Level-0 table #44: started
+2026/12/14-13:52:28.905 9ce856 Level-0 table #44: 236763 bytes OK
+2026/12/14-13:52:28.936 9ce856 Delete type=0 #41
+2026/12/14-13:52:46.884 9ce856 Level-0 table #46: started
+2026/12/14-13:52:46.893 9ce856 Level-0 table #46: 236572 bytes OK
+2026/12/14-13:52:47.159 9ce856 Delete type=0 #43
+2026/12/14-13:53:08.399 9ce851 Level-0 table #48: started
+2026/12/14-13:53:08.462 9ce851 Level-0 table #48: 237080 bytes OK
+2026/12/14-13:53:08.497 9ce851 Delete type=0 #45
+2026/12/14-13:53:08.499 9ce851 Compacting 4@0 + 1@1 files
+2026/12/14-13:53:08.636 9ce851 Generated table #49@0: 190 keys, 2183260 bytes
+2026/12/14-13:53:08.659 9ce851 Generated table #50@0: 131 keys, 158878 bytes
+2026/12/14-13:53:08.659 9ce851 Compacted 4@0 + 1@1 files => 2342138 bytes
+2026/12/14-13:53:08.663 9ce851 compacted to: files[ 0 3 1 0 0 0 0 ]
+2026/12/14-13:53:08.664 9ce851 Delete type=2 #42
+2026/12/14-13:53:08.664 9ce851 Delete type=2 #44
+2026/12/14-13:53:08.665 9ce851 Delete type=2 #46
+2026/12/14-13:53:08.665 9ce851 Delete type=2 #39
+2026/12/14-13:53:08.665 9ce851 Delete type=2 #48

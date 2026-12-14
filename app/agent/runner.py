@@ -498,7 +498,10 @@ def _wait_for_spa_hydration(page: Any, max_wait_ms: int = 4200) -> Dict[str, Any
             return last_snap
         if last_snap.get("fields") or len(last_snap.get("buttons") or []) >= 2 or time.time() >= deadline:
             return last_snap
-        page.wait_for_timeout(700)
+        try:
+            page.wait_for_timeout(700)
+        except Exception:
+            return last_snap
 
 
 class AgentApiClient:
@@ -1599,9 +1602,9 @@ def _execute_single_task_playwright(
                 page = context.new_page()
             try:
                 page.bring_to_front()
+                page.wait_for_timeout(1500)
             except Exception:
                 pass
-            page.wait_for_timeout(1500)
         try:
             page.evaluate(COOKIE_DISMISS_JS)
         except Exception:
@@ -1609,6 +1612,18 @@ def _execute_single_task_playwright(
 
         _update_browser_hud(page, task_label, f"Step {step_num}/16 ({sub_type}) — Checking auth & forms...")
         snapshot = _wait_for_spa_hydration(page, max_wait_ms=3800 if step_num <= 2 else 2200)
+        if page.is_closed():
+            if oauth_opener_page is not None and not oauth_opener_page.is_closed():
+                page = oauth_opener_page
+                oauth_opener_page = None
+            elif context.pages:
+                page = context.pages[-1]
+            try:
+                page.bring_to_front()
+                page.wait_for_timeout(1500)
+            except Exception:
+                pass
+            continue
         if step_num == 1:
             cls_detail = classify_auth_screen_detailed(snapshot, page_url=page.url, http_status=nav_status)
             if cls_detail["tier"] == "medium" and not cls_detail["requires_human"]:
@@ -1703,6 +1718,21 @@ def _execute_single_task_playwright(
                 captcha_gate_hits += 1
                 if captcha_gate_hits > 2:
                     msg = f"Form rejected / CAPTCHA kept resetting after {captcha_gate_hits - 1} attempts"
+                    if teach_mode:
+                        t_act, page = _pause_for_teach_mode(
+                            context, page, task_label, msg,
+                            domain_name, platform_family, last_auth_url, failed_selectors_this_task, playbook_path=playbook_path,
+                        )
+                        if t_act == "resume":
+                            captcha_gate_hits = 0
+                            playbook = get_site_playbook(domain_name, playbook_path=playbook_path)
+                            submitted_form_attempts.clear()
+                            continue
+                        if t_act == "done":
+                            _safe_api_update(api, campaign_id, task_id, status="SUBMITTED", submitted_backlink_url=page.url, notes="Completed in Teach Mode", log_line=f"Teach mode completed on {page.url}")
+                            return _close_extra_tabs(context, page, pre_task_pages)
+                        _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped in Teach Mode", log_line="Skipped by user in Teach Mode")
+                        return _close_extra_tabs(context, page, pre_task_pages)
                     _safe_api_update(api, campaign_id, task_id, status="NEEDS_USER_ACTION", submitted_backlink_url=page.url, notes=msg, log_line=msg)
                     console.print(f"[yellow]⏭ Stopped #{task.get('order_index')} ({msg}) -> next URL[/yellow]")
                     return _close_extra_tabs(context, page, pre_task_pages)
@@ -2205,6 +2235,20 @@ def _execute_single_task_playwright(
             if act_code == "PAUSE_WRONG_PASSWORD":
                 record_playbook_failure(domain_name, reason=err_action["reason"], playbook_path=playbook_path)
                 record_auth_attempt(domain_name, auth_screen, "FAILED", playbook_path=playbook_path)
+                if teach_mode:
+                    t_act, page = _pause_for_teach_mode(
+                        context, page, task_label, f"Login failed ({err_action['reason']})",
+                        domain_name, platform_family, last_auth_url, failed_selectors_this_task, playbook_path=playbook_path,
+                    )
+                    if t_act == "resume":
+                        playbook = get_site_playbook(domain_name, playbook_path=playbook_path)
+                        submitted_form_attempts.clear()
+                        continue
+                    if t_act == "done":
+                        _safe_api_update(api, campaign_id, task_id, status="SUBMITTED", submitted_backlink_url=page.url, notes="Completed in Teach Mode", log_line=f"Teach mode completed on {page.url}")
+                        return _close_extra_tabs(context, page, pre_task_pages)
+                    _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped in Teach Mode", log_line="Skipped by user in Teach Mode")
+                    return _close_extra_tabs(context, page, pre_task_pages)
                 _safe_api_update(
                     api, campaign_id, task_id,
                     status="NEEDS_USER_ACTION",
@@ -2262,6 +2306,20 @@ def _execute_single_task_playwright(
                                 unverified_auth_transition = True
                                 console.print(f"  [dim]↳ Auth outcome unverified on {page.url} — checking page for profile/submission forms...[/dim]")
                             else:
+                                if teach_mode:
+                                    t_act, page = _pause_for_teach_mode(
+                                        context, page, task_label, f"Uncertain auth outcome: {outcome_info['reason']}",
+                                        domain_name, platform_family, last_auth_url, failed_selectors_this_task, playbook_path=playbook_path,
+                                    )
+                                    if t_act == "resume":
+                                        playbook = get_site_playbook(domain_name, playbook_path=playbook_path)
+                                        submitted_form_attempts.clear()
+                                        continue
+                                    if t_act == "done":
+                                        _safe_api_update(api, campaign_id, task_id, status="SUBMITTED", submitted_backlink_url=page.url, notes="Completed in Teach Mode", log_line=f"Teach mode completed on {page.url}")
+                                        return _close_extra_tabs(context, page, pre_task_pages)
+                                    _safe_api_update(api, campaign_id, task_id, status="SKIPPED", notes="Skipped in Teach Mode", log_line="Skipped by user in Teach Mode")
+                                    return _close_extra_tabs(context, page, pre_task_pages)
                                 _safe_api_update(
                                     api, campaign_id, task_id,
                                     status="NEEDS_USER_ACTION",

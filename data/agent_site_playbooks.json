@@ -139,6 +139,36 @@
     "success_count": 1,
     "updated_at": "2026-12-10T06:46:56.743956+00:00"
   },
+  "outdooractive.com": {
+    "confidence": 0.5,
+    "domain": "outdooractive.com",
+    "failure_count": 0,
+    "field_hints": {
+      "username": [
+        "label:I agree to my personal data being stored and processed by Outdooractive AG for t",
+        "input[name=\"userConfirm\"]"
+      ]
+    },
+    "nav_steps": [
+      {
+        "kind": "click",
+        "label": "Accept",
+        "selector": "#registerButton",
+        "url": "https://www.outdooractive.com/en/community/accept-terms.html"
+      },
+      {
+        "kind": "click",
+        "label": "Continue with Google",
+        "selector": "button",
+        "url": "https://www.outdooractive.com/en/community/register.html"
+      }
+    ],
+    "platform_family": "generic",
+    "profile_or_submit_url": "https://www.outdooractive.com/en/community/accept-terms.html",
+    "success_count": 0,
+    "updated_at": "2026-12-14T05:43:57.467979+00:00",
+    "version": 6
+  },
   "slideserve.com": {
     "confidence": 0.5,
     "domain": "slideserve.com",
@@ -147,6 +177,46 @@
     "success_count": 0,
     "updated_at": "2026-12-12T06:03:21.472701+00:00",
     "version": 2
+  },
+  "squarespace.com": {
+    "auth_url": "https://login.squarespace.com/api/1/login/oauth/provider/authorize?client_id=wAHMs0yNCd2CyyoI0Eclva4GmZ1qqRPx&redirect_uri=https%3A%2F%2Faccount.squarespace.com%2Foauth-connect&state=v2.local.E0fijET5LdEYgrqUqoy1_YIUqC3Dc6RKlZL9TYoJTFC_mtvGW3g_7L8AKomBC-mfrYm4P_2YIUqzxCWlvDVDaZrZCxwNUxlV9Qlwf5HASHQdIUhXM44KLTEADxp8RuHbzco6C5W9toT6p24y4NITruBVQsRFeSr8ZUZWNV3tQj59c6ZE4O0bKro1OYFJhPaVX1Qh7qz3DGRxrBh1RXnd8fYLQkRlYDWlMIgkQM93HNJK5DKgsmGC6lIaLplrY5Xr5HtE8FOA3QvBRrVHGRpJeOF38266sF_VoAfS1k4u-AFcWESRTainx5lWn4hhzLkS1KgonQcAk-zjEA&options=%7B%22isCloseVisible%22%3Afalse%2C%22isCreateAccountViewActive%22%3Afalse%7D&force_login=false",
+    "confidence": 0.67,
+    "domain": "squarespace.com",
+    "failure_count": 0,
+    "field_hints": {
+      "brand_name": [
+        "label:DISPLAY NAME",
+        "input[name=\"displayName\"]"
+      ],
+      "project_url": [
+        "label:WEBSITE",
+        "input[name=\"websiteUrl\"]"
+      ]
+    },
+    "history": [
+      {
+        "auth_url": "https://login.squarespace.com/api/1/login/oauth/provider/authorize?client_id=wAHMs0yNCd2CyyoI0Eclva4GmZ1qqRPx&redirect_uri=https%3A%2F%2Faccount.squarespace.com%2Foauth-connect&state=v2.local.E0fijET5LdEYgrqUqoy1_YIUqC3Dc6RKlZL9TYoJTFC_mtvGW3g_7L8AKomBC-mfrYm4P_2YIUqzxCWlvDVDaZrZCxwNUxlV9Qlwf5HASHQdIUhXM44KLTEADxp8RuHbzco6C5W9toT6p24y4NITruBVQsRFeSr8ZUZWNV3tQj59c6ZE4O0bKro1OYFJhPaVX1Qh7qz3DGRxrBh1RXnd8fYLQkRlYDWlMIgkQM93HNJK5DKgsmGC6lIaLplrY5Xr5HtE8FOA3QvBRrVHGRpJeOF38266sF_VoAfS1k4u-AFcWESRTainx5lWn4hhzLkS1KgonQcAk-zjEA&options=%7B%22isCloseVisible%22%3Afalse%2C%22isCreateAccountViewActive%22%3Afalse%7D&force_login=false",
+        "platform_family": "generic",
+        "profile_or_submit_url": null,
+        "updated_at": "2026-12-14T08:30:11.697212+00:00",
+        "version": 3
+      }
+    ],
+    "last_status": "SUBMITTED",
+    "last_verified_at": "2026-12-14T08:32:55.163119+00:00",
+    "nav_steps": [
+      {
+        "kind": "click",
+        "label": "SAVE",
+        "selector": "button",
+        "url": "https://account.squarespace.com/settings"
+      }
+    ],
+    "platform_family": "generic",
+    "profile_or_submit_url": "https://account.squarespace.com/settings",
+    "success_count": 1,
+    "updated_at": "2026-12-14T08:32:55.163167+00:00",
+    "version": 6
   },
   "u.pcloud.link": {
     "confidence": 0.5,
