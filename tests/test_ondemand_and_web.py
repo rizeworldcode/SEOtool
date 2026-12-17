@@ -1905,3 +1905,425 @@ def test_agent_auth_benchmark_patterns_from_live_logs():
 
     _probe_direct_auth_url(FakeCtx(), None, "https://u.pcloud.link/#/login", set())
     assert "https://u.pcloud.link/" not in seen_req_urls
+
+
+def test_spa_contact_signals_never_false_pass_and_brand_flags_reflect_score():
+    from app.authority.ondemand import CrawledPageSummary, compute_moz_spam_score
+
+    spa_summary = CrawledPageSummary(
+        url="https://spa.example/",
+        normalized_url="https://spa.example/",
+        domain="spa.example",
+        http_status=200,
+        title="OK",
+        meta_description="",
+        canonical_url=None,
+        h1_headings=[],
+        h2_headings=[],
+        language="en",
+        internal_out_links=0,
+        external_out_links=0,
+        response_time_ms=10.0,
+        source_type="live_crawl",
+        html_bytes=500,
+        visible_text_bytes=40,
+        text_to_html_ratio=0.08,
+        has_phone=False,
+        has_email=False,
+        has_meta_keywords=True,
+        meta_keywords_len=40,
+        is_js_spa=True,
+        visible_word_count=8,
+    )
+    pct, _risk, _pen, _flags, audit = compute_moz_spam_score(
+        site_boundary="medium.com",
+        target_url="https://medium.com/",
+        target_summary=spa_summary,
+        internal_links=[],
+        external_links=[],
+        archive_snapshots=10,
+        domain_age_years=10,
+        discovered_pages_count=1,
+    )
+    sig_map = {item["id"]: item for item in audit}
+    assert sig_map["S08"]["status"] == "SKIPPED"
+    assert sig_map["S10"]["status"] == "SKIPPED"
+    assert pct >= 2.0
+
+
+def test_penzu_style_false_positives_eliminated_and_real_subpage_contacts_detected(monkeypatch):
+    import httpx
+    from app.authority.ondemand import OnDemandAuthorityAnalyzer, compute_moz_spam_score
+
+    monkeypatch.setattr("app.authority.ondemand.validate_url_safety", lambda url: url)
+
+    # Simulated penzu.com-like HTML: contains 10-digit JS chunk IDs, "hotel:", CSS font-family,
+    # OpenGraph meta tags, "/contact" link without email, "favicon" word in JS comment, and MIT author email in <script>
+    penzu_like_html = """
+    <!doctype html>
+    <html>
+      <head>
+        <title>Penzu — Free Online Diary and Personal Journal</title>
+        <meta name="description" content="Write privately in your free online journal and personal diary.">
+        <meta property="og:title" content="Penzu Journal">
+        <style>body { font-family: Arial, sans-serif; }</style>
+        <script>
+          /* MIT License - author@gmail.com - favicon helper */
+          window.__CHUNK_ID = "9876543210";
+          const cfg = { hotel: "true", range: "800-555-0199" };
+        </script>
+      </head>
+      <body>
+        <h1>Your Private Online Journal</h1>
+        <p>Keep your thoughts safe and organized every day across all devices.</p>
+        <a href="/features">Features</a>
+        <a href="/pricing">Pricing</a>
+      </body>
+    </html>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path in ("/", ""):
+            return httpx.Response(200, headers={"content-type": "text/html"}, text=penzu_like_html)
+        return httpx.Response(404, headers={"content-type": "text/html"}, text="Not found")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    analyzer = OnDemandAuthorityAnalyzer(
+        enable_live_crawl=True,
+        enable_archive_lookup=False,
+        http_client=client,
+        persist_to_mongodb=False,
+    )
+    fetched = analyzer._fetch_single_page("https://penzu.com/", "penzu.com", is_seed_page=True)
+    assert fetched is not None
+    summary, _links, _norm = fetched
+
+    assert summary.has_phone is False
+    assert summary.has_email is False
+    assert summary.has_font_api is False
+    assert summary.has_fb_pixel is False
+    assert summary.has_favicon is False
+
+    _pct, _risk, _pen, _flags, audit = compute_moz_spam_score(
+        site_boundary="penzu.com",
+        target_url="https://penzu.com/",
+        target_summary=summary,
+        internal_links=[],
+        external_links=[],
+        archive_snapshots=50,
+        domain_age_years=12,
+        discovered_pages_count=3,
+    )
+    s_map = {item["id"]: item for item in audit}
+    assert s_map["S08"]["status"] == "FLAGGED"
+    assert s_map["S10"]["status"] == "FLAGGED"
+    assert s_map["S05"]["status"] == "FLAGGED"
+    assert s_map["S18"]["status"] == "FLAGGED"
+    assert s_map["S19"]["status"] == "FLAGGED"
+
+    # Moz Benchmark Alignment:
+    # 1. penzu.com real 4-flag profile (S07 DoubleClick, S08 Phone, S19 FB Pixel, S12 Meta Keywords) -> 7.0% (Moz = 7%)
+    from app.authority.ondemand import CrawledPageSummary
+    penzu_real_4flags = CrawledPageSummary(
+        url="https://penzu.com/",
+        normalized_url="https://penzu.com/",
+        domain="penzu.com",
+        http_status=200,
+        title="Penzu — Free Online Diary and Personal Journal",
+        meta_description="Write privately in your free online journal and personal diary.",
+        canonical_url="https://penzu.com/",
+        h1_headings=["Online Diary"],
+        h2_headings=[],
+        language="en",
+        internal_out_links=25,
+        external_out_links=4,
+        response_time_ms=50.0,
+        source_type="live_crawl",
+        html_bytes=18000,
+        visible_text_bytes=2400,
+        text_to_html_ratio=0.13,
+        has_font_api=True,
+        has_gtm=True,
+        has_doubleclick=False,
+        has_phone=False,
+        has_social_links=True,
+        has_email=True,
+        has_favicon=True,
+        has_fb_pixel=False,
+        has_meta_keywords=True,
+        meta_keywords_len=45,
+        visible_word_count=380,
+    )
+    penzu_pct, _, penzu_pen, penzu_flags, _ = compute_moz_spam_score(
+        site_boundary="penzu.com",
+        target_url="https://penzu.com/",
+        target_summary=penzu_real_4flags,
+        internal_links=[],
+        external_links=[],
+        archive_snapshots=80,
+        domain_age_years=14,
+        discovered_pages_count=45,
+    )
+    assert len(penzu_flags) == 4
+    assert penzu_pct == 7.0
+    assert penzu_pen == 0.0  # DA & PA remain 100% untouched
+
+    # 2. slideshare.net real 6-trust-flag profile (S06, S07, S08, S10, S18, S19 flagged) -> 16.0% (Moz = 16%)
+    slideshare_6flags = CrawledPageSummary(
+        url="https://www.slideshare.net/",
+        normalized_url="https://www.slideshare.net/",
+        domain="slideshare.net",
+        http_status=200,
+        title="SlideShare | Scribd",
+        meta_description="Discover, Share, and Present presentations and infographics.",
+        canonical_url="https://www.slideshare.net/",
+        h1_headings=["SlideShare"],
+        h2_headings=[],
+        language="en",
+        internal_out_links=20,
+        external_out_links=5,
+        response_time_ms=50.0,
+        source_type="live_crawl",
+        html_bytes=15000,
+        visible_text_bytes=1800,
+        text_to_html_ratio=0.12,
+        has_font_api=True,
+        has_gtm=False,
+        has_doubleclick=False,
+        has_phone=False,
+        has_social_links=True,
+        has_email=False,
+        has_favicon=False,
+        has_fb_pixel=False,
+        has_meta_keywords=False,
+        meta_keywords_len=0,
+        visible_word_count=300,
+    )
+    ss_pct, _, ss_pen, ss_flags, _ = compute_moz_spam_score(
+        site_boundary="slideshare.net",
+        target_url="https://www.slideshare.net/",
+        target_summary=slideshare_6flags,
+        internal_links=[],
+        external_links=[],
+        archive_snapshots=100,
+        domain_age_years=16,
+        discovered_pages_count=30,
+    )
+    assert len(ss_flags) == 6
+    assert ss_pct == 16.0
+    assert ss_pen == 0.0
+
+
+def test_multipage_20page_normalization_bot_interstitial_rejection_and_inbound_backlink_spam(monkeypatch):
+    import httpx
+    from app.authority.ondemand import (
+        CrawledPageSummary,
+        LinkDetailEntry,
+        OnDemandAuthorityAnalyzer,
+        compute_moz_spam_score,
+        evaluate_referring_domain_spam,
+    )
+
+    monkeypatch.setattr("app.authority.ondemand.validate_url_safety", lambda url: url)
+
+    # 1. Fastly/CDN 'Client Challenge' interstitial (240B, HTTP 200) must be rejected (never treated as site HTML)
+    challenge_html = """
+    <html><head><title>Client Challenge</title></head>
+    <body><p>Client Challenge A required part of this site couldn't load. This may be due to a browser
+    extension, network issues, or browser settings. Please check your connection, disable any ad blockers,
+    or try using a different browser.</p></body></html>
+    """
+
+    def challenge_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/html"}, text=challenge_html)
+
+    ch_analyzer = OnDemandAuthorityAnalyzer(
+        enable_live_crawl=True,
+        enable_archive_lookup=False,
+        http_client=httpx.Client(transport=httpx.MockTransport(challenge_handler)),
+        persist_to_mongodb=False,
+    )
+    assert ch_analyzer._fetch_single_page("https://slideshare.net/", "slideshare.net", is_seed_page=True) is None
+
+    # 2. 20-page CJK crawl (hatena.ne.jp: title 'はてな' = 3 Japanese chars, 306 total ext links across 20 pages)
+    #    must NOT falsely flag S15, S20, S21, or S22, matching Moz = 14.0% with penalty = 0.0
+    hatena_pages = [
+        CrawledPageSummary(
+            url=f"https://hatena.ne.jp/p{i}",
+            normalized_url="https://hatena.ne.jp/" if i == 0 else f"https://hatena.ne.jp/p{i}",
+            domain="hatena.ne.jp",
+            http_status=200,
+            title="はてな",
+            meta_description="はてなブックマークはオンラインでブックマークを無料で保存できるソーシャルブックマークサービスです。",
+            canonical_url="https://hatena.ne.jp/",
+            internal_out_links=180,
+            external_out_links=15,
+            source_type="live_crawl",
+            html_bytes=40000,
+            visible_text_bytes=16976,
+            has_font_api=False,
+            has_gtm=True,
+            has_doubleclick=False,
+            has_phone=False,
+            has_social_links=True,
+            has_email=False,
+            has_favicon=True,
+            has_fb_pixel=False,
+            has_meta_keywords=(i == 0),
+            meta_keywords_len=41 if i == 0 else 0,
+            visible_word_count=200,
+        )
+        for i in range(20)
+    ]
+    hatena_ext_links = [
+        LinkDetailEntry(
+            source_url=f"https://hatena.ne.jp/p{i % 20}",
+            target_url=f"https://ext-news-{i % 80}.jp/article",
+            source_domain="hatena.ne.jp",
+            target_domain=f"ext-news-{i % 80}.jp",
+            anchor_text="記事を読む",
+            rel_attributes="dofollow",
+            dom_context="article",
+            is_internal=False,
+            quality_weight=1.0,
+            provenance="live_dom",
+        )
+        for i in range(306)
+    ]
+    hatena_int_links = [
+        LinkDetailEntry(
+            source_url="https://hatena.ne.jp/",
+            target_url=f"https://hatena.ne.jp/p{i}",
+            source_domain="hatena.ne.jp",
+            target_domain="hatena.ne.jp",
+            anchor_text="Entry",
+            rel_attributes="dofollow",
+            dom_context="main",
+            is_internal=True,
+            quality_weight=1.0,
+            provenance="live_dom",
+        )
+        for i in range(300)
+    ]
+    h_pct, _, h_pen, h_flags, h_audit = compute_moz_spam_score(
+        site_boundary="hatena.ne.jp",
+        target_url="https://hatena.ne.jp/",
+        target_summary=hatena_pages[0],
+        internal_links=hatena_int_links,
+        external_links=hatena_ext_links,
+        archive_snapshots=120,
+        domain_age_years=20,
+        discovered_pages_count=200,
+        crawled_domain_pages=hatena_pages,
+    )
+    h_map = {a["id"]: a["status"] for a in h_audit}
+    assert h_map["S15"] == "PASS"
+    assert h_map["S20"] == "PASS"
+    assert h_map["S21"] == "PASS"
+    assert h_map["S22"] == "PASS"
+    assert h_pct == 14.0
+    assert h_pen == 0.0
+
+    # 3. Inbound Referring-Domain Spam & Suspicion Evaluation
+    clean_ref_pct, clean_susp, _ = evaluate_referring_domain_spam(
+        "en.wikipedia.org", "https://en.wikipedia.org/wiki/SEO", "Search engine optimization"
+    )
+    assert clean_ref_pct == 1.0 and clean_susp is False
+
+    toxic_ref_pct, toxic_susp, _ = evaluate_referring_domain_spam(
+        "free-casino-backlink-247.xyz",
+        "http://free-casino-backlink-247.xyz/linklist",
+        "best online casino payday loan bonus",
+    )
+    assert toxic_ref_pct >= 61.0 and toxic_susp is True
+
+    # Target site with suspicious/high-spam inbound backlinks must flag S21 & S27 and elevate Spam Score
+    clean_site_summary = CrawledPageSummary(
+        url="https://nicheblog.org/",
+        normalized_url="https://nicheblog.org/",
+        domain="nicheblog.org",
+        http_status=200,
+        title="NicheBlog — Tech & Product Guides",
+        meta_description="Detailed software tutorials, reviews, and practical guides for engineers.",
+        canonical_url="https://nicheblog.org/",
+        internal_out_links=15,
+        external_out_links=4,
+        source_type="live_crawl",
+        html_bytes=12000,
+        visible_text_bytes=2500,
+        has_font_api=True,
+        has_gtm=True,
+        has_doubleclick=False,
+        has_phone=True,
+        has_social_links=True,
+        has_email=True,
+        has_favicon=True,
+        has_fb_pixel=False,
+        visible_word_count=400,
+    )
+    base_pct, _, base_pen, _, _ = compute_moz_spam_score(
+        site_boundary="nicheblog.org",
+        target_url="https://nicheblog.org/",
+        target_summary=clean_site_summary,
+        internal_links=[],
+        external_links=[],
+        archive_snapshots=35,
+        domain_age_years=5,
+        discovered_pages_count=12,
+    )
+    toxic_inbounds = [
+        LinkDetailEntry(
+            source_url="http://casino-backlinks-99.xyz/links",
+            target_url="https://nicheblog.org/",
+            source_domain="casino-backlinks-99.xyz",
+            target_domain="nicheblog.org",
+            anchor_text="casino payday loan bonus",
+            rel_attributes="dofollow",
+            dom_context="body",
+            is_internal=False,
+            quality_weight=1.0,
+            provenance="live_web_backlink",
+        ),
+        LinkDetailEntry(
+            source_url="http://cheap-poker-directory-77.top/dump",
+            target_url="https://nicheblog.org/",
+            source_domain="cheap-poker-directory-77.top",
+            target_domain="nicheblog.org",
+            anchor_text="viagra betting free money",
+            rel_attributes="dofollow",
+            dom_context="body",
+            is_internal=False,
+            quality_weight=1.0,
+            provenance="live_web_backlink",
+        ),
+        LinkDetailEntry(
+            source_url="https://devblog.example.com/post",
+            target_url="https://nicheblog.org/",
+            source_domain="devblog.example.com",
+            target_domain="nicheblog.org",
+            anchor_text="Niche Blog Guide",
+            rel_attributes="dofollow",
+            dom_context="article",
+            is_internal=False,
+            quality_weight=1.0,
+            provenance="live_web_backlink",
+        ),
+    ]
+    tox_pct, _, tox_pen, _, tox_audit = compute_moz_spam_score(
+        site_boundary="nicheblog.org",
+        target_url="https://nicheblog.org/",
+        target_summary=clean_site_summary,
+        internal_links=[],
+        external_links=[],
+        archive_snapshots=35,
+        domain_age_years=5,
+        discovered_pages_count=12,
+        inbound_backlinks=toxic_inbounds,
+    )
+    tox_map = {a["id"]: a for a in tox_audit}
+    assert base_pct == 1.0
+    assert tox_map["S21"]["status"] == "FLAGGED"
+    assert "Suspicious inbound referring sites" in tox_map["S21"]["detail"]
+    assert tox_map["S27"]["status"] == "FLAGGED"
+    assert tox_pct >= 14.0
+    assert base_pen == 0.0 and tox_pen == 0.0  # DA & PA penalty strictly unchanged!

@@ -4648,8 +4648,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <select id="optMaxPages" class="hero-select">
               <option value="1">1 page (Fastest)</option>
               <option value="3">3 pages</option>
-              <option value="5" selected>5 pages (Balanced)</option>
-              <option value="10">10 pages (Deep)</option>
+              <option value="5">5 pages (Balanced)</option>
+              <option value="10" selected>10 pages (Deep)</option>
+              <option value="20">20 pages (Full Site Deep)</option>
             </select>
           </label>
           <label class="hero-opt-badge" title="Bypass 7-day MongoDB cache and run a fresh real-time scan">
@@ -7297,21 +7298,35 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       inbound.forEach(b => {
         const dom = b.source_domain || 'unknown';
         if (!siteGroups[dom]) {
-          siteGroups[dom] = { domain: dom, count: 0, dofollow: 0, nofollow: 0, prov: b.provenance || 'index' };
+          siteGroups[dom] = { domain: dom, count: 0, dofollow: 0, nofollow: 0, prov: b.provenance || 'index', spamPct: null, suspicious: false };
         }
         siteGroups[dom].count += 1;
+        if (b.source_spam_pct !== undefined && b.source_spam_pct !== null) {
+          siteGroups[dom].spamPct = Math.max(siteGroups[dom].spamPct || 0, Number(b.source_spam_pct));
+        }
+        if (b.source_is_suspicious) siteGroups[dom].suspicious = true;
         if ((b.rel_attributes || '').includes('nofollow')) siteGroups[dom].nofollow += 1;
         else siteGroups[dom].dofollow += 1;
       });
       const groupedSites = Object.values(siteGroups).sort((a, b) => b.count - a.count);
+      const suspCount = groupedSites.filter(g => g.suspicious).length;
       safeSetText('inboundSampleSitesText',
-        groupedSites.length ? `Showing ${inbound.length} sampled backlinks across ${groupedSites.length} referring sites` : 'No sample URLs discovered');
+        groupedSites.length ? `Showing ${inbound.length} sampled backlinks across ${groupedSites.length} referring sites (${suspCount} suspicious)` : 'No sample URLs discovered');
+
+      const _refSpamTag = (pct, susp) => {
+        if (pct === null || pct === undefined) return '';
+        const bg = susp ? (pct >= 61 ? '#fef2f2' : '#fffbeb') : '#ecfdf5';
+        const fg = susp ? (pct >= 61 ? '#dc2626' : '#d97706') : '#059669';
+        const bd = susp ? (pct >= 61 ? '#fecaca' : '#fde68a') : '#a7f3d0';
+        const lbl = susp ? `Spam ${Math.round(pct)}% • Suspicious` : `Spam ${Math.round(pct)}%`;
+        return `<span class="tag" style="margin-left:6px; background:${bg}; color:${fg}; border:1px solid ${bd};">${lbl}</span>`;
+      };
 
       const tbodySites = document.getElementById('tbodyReferringSites');
       if (tbodySites) {
         tbodySites.innerHTML = groupedSites.length ? groupedSites.map(g => `
           <tr>
-            <td style="font-weight:700; color:var(--text-main);">${escapeHtml(g.domain)}</td>
+            <td style="font-weight:700; color:var(--text-main);">${escapeHtml(g.domain)}${_refSpamTag(g.spamPct, g.suspicious)}</td>
             <td style="font-weight:700; color:var(--text-main);" class="mono">${g.count}</td>
             <td class="mono">${g.dofollow} Dofollow / ${g.nofollow} Nofollow</td>
             <td><span class="tag tag-ctx">${escapeHtml(g.prov)}</span></td>
@@ -7324,7 +7339,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         tbodyInbound.innerHTML = inbound.length ? inbound.map(b => `
           <tr>
             <td class="url-cell"><a href="${escapeHtml(b.source_url)}" target="_blank" rel="noopener" class="url-link">${escapeHtml(b.source_url)}</a></td>
-            <td style="font-weight:600; color:var(--text-main);">${escapeHtml(b.source_domain)}</td>
+            <td style="font-weight:600; color:var(--text-main);">${escapeHtml(b.source_domain)}${_refSpamTag(b.source_spam_pct, b.source_is_suspicious)}</td>
             <td class="url-cell">${escapeHtml(b.target_url)}</td>
             <td>${escapeHtml(b.anchor_text || '[No Anchor]')}</td>
             <td><span class="tag ${(b.rel_attributes || '').includes('nofollow') ? 'tag-nofollow' : 'tag-dofollow'}">${escapeHtml(b.rel_attributes || '')}</span></td>
