@@ -132,12 +132,23 @@
   },
   "medium.com": {
     "auth_url": "https://medium.com/",
+    "confidence": 0.67,
     "domain": "medium.com",
+    "failure_count": 0,
     "last_status": "LIVE_VERIFIED",
+    "nav_steps": [
+      {
+        "kind": "click",
+        "label": "Publish",
+        "selector": "button",
+        "url": "https://medium.com/new-story"
+      }
+    ],
     "platform_family": "web2_blog",
     "profile_or_submit_url": "https://medium.com/new-story",
     "success_count": 1,
-    "updated_at": "2026-12-10T06:46:56.743956+00:00"
+    "updated_at": "2026-12-14T09:26:35.835541+00:00",
+    "version": 5
   },
   "outdooractive.com": {
     "confidence": 0.5,
